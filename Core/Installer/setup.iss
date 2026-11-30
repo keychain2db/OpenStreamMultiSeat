@@ -1,4 +1,4 @@
-; OpenStreamMS — Inno Setup Script
+﻿; OpenStreamMS — Inno Setup Script
 ; Requiere Inno Setup 6.7+ https://jrsoftware.org/isinfo.php (fondos y tema claro/oscuro: theme.iss)
 ;
 ; Antes de compilar ejecuta: build-installer.bat

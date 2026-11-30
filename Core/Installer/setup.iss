@@ -168,6 +168,7 @@ Type: files;     Name: "{app}\openstream*.log"
 [Code]
 var
   ServiceWasRunning: Boolean;   // el servicio estaba en marcha antes de instalar
+  InstallFilesStarted: Boolean;
   InstallFinished:   Boolean;   // se llegó al final (ssPostInstall)
 
 // Detiene el servicio y mata todo proceso que se ejecute desde {app} (bandeja,
@@ -205,6 +206,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then InstallFilesStarted := True;
   if CurStep = ssPostInstall then InstallFinished := True;
 end;
 
@@ -215,7 +217,14 @@ var
   ResultCode: Integer;
 begin
   if ServiceWasRunning and not InstallFinished then
+  begin
+    if InstallFilesStarted then
+    begin
+      Log('OpenStreamMS files may have been replaced. Service restart was skipped until a verified installation is restored.');
+      Exit;
+    end;
     Exec(ExpandConstant('{sys}\net.exe'), 'start "{#AppService}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 end;
 
 // El driver de pantalla (RemoteIdd), que se instala siempre, cambia TermService: entra en

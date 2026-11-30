@@ -15,7 +15,7 @@ try
             InstalledPayload.CheckUpgrade(root, inventory);
             break;
         case ["prepare-upgrade-root"]:
-            Console.WriteLine(SecureFile.EnsureInstallerRecoveryDirectory());
+            Console.WriteLine(RecoverySecurity.EnsureInstallerRecoveryDirectory());
             break;
         case ["snapshot-upgrade", var root, var destination, var inventory]:
             InstalledPayload.Snapshot(root, destination, inventory);
@@ -25,13 +25,13 @@ try
             break;
         case ["save-installer-upgrade", var root, var inventory]:
             string pendingSnapshot = GetInstallerSnapshotPath();
-            SecureFile.RequireInstallerApplicationTree(root);
+            RecoverySecurity.RequireInstallerApplicationTree(root);
             InstalledPayload.Snapshot(root, pendingSnapshot, inventory);
             break;
         case ["recover-installer-upgrade", var target]:
             string source = GetInstallerSnapshotPath();
-            SecureFile.RequireAdminControlledTree(new DirectoryInfo(source));
-            SecureFile.RequireInstallerApplicationTree(target);
+            RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(source));
+            RecoverySecurity.RequireInstallerApplicationTree(target);
             InstalledPayload.Restore(source, target, reconcileUpgrade: true);
             break;
         case ["restore", var snapshot, var target]:
@@ -52,4 +52,4 @@ catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or J
 }
 
 static string GetInstallerSnapshotPath() =>
-    Path.Combine(SecureFile.EnsureInstallerRecoveryDirectory(), "Pending");
+    Path.Combine(RecoverySecurity.EnsureInstallerRecoveryDirectory(), "Pending");

@@ -137,6 +137,7 @@ jobs:
           set -euo pipefail
           cmake -S apollo-source -B apollo-build -G Ninja \
             -DBUILD_TESTS=ON \
+            -DAPOLLO_REMOTEIDD=ON \
             -DNPM_OFFLINE=OFF \
             -DCMAKE_BUILD_TYPE=Debug
           cmake --build apollo-build --parallel 4

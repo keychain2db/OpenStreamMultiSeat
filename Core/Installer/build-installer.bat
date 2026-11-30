@@ -91,6 +91,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo [2f/3] Recording the installer payload inventory...
+node "%~dp0..\..\tests\installer-file-inventory.cjs" "%PUBLISH_DIR%"
+if errorlevel 1 (
+    echo ERROR: Installer payload inventory generation failed.
+    exit /b 1
+)
+
 echo [2d/3] Building the self-contained installer recovery helper...
 dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release --output "%~dp0Recovery\bin\installer"
 if errorlevel 1 (

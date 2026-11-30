@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.Win32;
 using OpenStreamMS.Core.Helpers;
 
 try
@@ -26,7 +28,7 @@ try
         case ["save-installer-upgrade", var root, var inventory]:
             string pendingSnapshot = GetInstallerSnapshotPath();
             RecoverySecurity.RequireInstallerApplicationTree(root);
-            InstalledPayload.Snapshot(root, pendingSnapshot, inventory);
+            InstalledPayload.Snapshot(root, pendingSnapshot, inventory, ReadUninstallRegistration());
             break;
         case ["recover-installer-upgrade", var target]:
             string source = GetInstallerSnapshotPath();
@@ -34,6 +36,7 @@ try
                 break;
             RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(source));
             RecoverySecurity.RequireInstallerApplicationTree(target);
+            InstalledPayload.RequireUnchangedUninstallerFiles(source, target, ReadUninstallRegistration());
             InstalledPayload.Restore(source, target, reconcileUpgrade: true);
             break;
         case ["discard-installer-upgrade", var target]:
@@ -80,4 +83,47 @@ static bool HasPendingSnapshot(string path)
     {
         return false;
     }
+}
+
+static string ReadUninstallRegistration()
+{
+    const string path = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{F2A1B3C4-D5E6-7890-ABCD-EF1234567891}_is1";
+    using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+    using var key = machine.OpenSubKey(path);
+    if (key is null || key.SubKeyCount != 0)
+        throw new IOException("Could not read the original OpenStreamMS uninstall registration.");
+
+    using var hasher = SHA256.Create();
+    using var stream = new CryptoStream(Stream.Null, hasher, CryptoStreamMode.Write);
+    using var writer = new BinaryWriter(stream);
+    foreach (string name in key.GetValueNames().Order(StringComparer.OrdinalIgnoreCase))
+    {
+        writer.Write(name);
+        writer.Write((int)key.GetValueKind(name));
+        switch (key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames))
+        {
+            case string text:
+                writer.Write(text);
+                break;
+            case string[] texts:
+                writer.Write(texts.Length);
+                foreach (string item in texts) writer.Write(item);
+                break;
+            case int number:
+                writer.Write(number);
+                break;
+            case long number:
+                writer.Write(number);
+                break;
+            case byte[] data:
+                writer.Write(data.Length);
+                writer.Write(data);
+                break;
+            default:
+                throw new IOException("Unsupported OpenStreamMS uninstall registry value.");
+        }
+    }
+    writer.Flush();
+    stream.FlushFinalBlock();
+    return Convert.ToHexString(hasher.Hash!);
 }

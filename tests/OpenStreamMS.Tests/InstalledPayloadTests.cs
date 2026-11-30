@@ -107,6 +107,39 @@ public sealed class InstalledPayloadTests : IDisposable
     }
 
     [Fact]
+    public void UpgradeRollbackRequiresUnchangedUninstallerFilesAndRegistration()
+    {
+        WriteInventory(Executable, Assembly);
+        string uninstallLog = Path.Combine(Root, "unins000.dat");
+        string uninstaller = Path.Combine(Root, "unins000.exe");
+        File.WriteAllText(uninstallLog, "original uninstall log");
+        File.WriteAllText(uninstaller, "original uninstaller");
+        string snapshot = Path.Combine(_work, "snapshot");
+        string registration = "registry-state-before-upgrade";
+        InstalledPayload.Snapshot(Root, snapshot, Path.Combine(Root, "installer-files.json"), registration);
+
+        InstalledPayload.RequireUnchangedUninstallerFiles(snapshot, Root, registration);
+        Assert.Throws<IOException>(() =>
+            InstalledPayload.RequireUnchangedUninstallerFiles(snapshot, Root, "changed-registry-state"));
+
+        File.WriteAllText(uninstallLog, "replaced uninstall log");
+        Assert.Throws<IOException>(() => InstalledPayload.RequireUnchangedUninstallerFiles(snapshot, Root, registration));
+        File.WriteAllText(uninstallLog, "original uninstall log");
+        File.WriteAllText(Path.Combine(Root, "unins001.exe"), "another uninstaller");
+        Assert.Throws<IOException>(() => InstalledPayload.RequireUnchangedUninstallerFiles(snapshot, Root, registration));
+    }
+
+    [Fact]
+    public void UpgradeSnapshotRejectsMissingOriginalUninstallerFiles()
+    {
+        WriteInventory(Executable, Assembly);
+        string snapshot = Path.Combine(_work, "snapshot");
+        Assert.Throws<IOException>(() => InstalledPayload.Snapshot(Root, snapshot,
+            Path.Combine(Root, "installer-files.json"), "registry-state-before-upgrade"));
+        Assert.False(Directory.Exists(snapshot));
+    }
+
+    [Fact]
     public void VerifiesExactApplicationBytesWhileIgnoringMutableConfiguration()
     {
         WriteInventory(Executable, Assembly);

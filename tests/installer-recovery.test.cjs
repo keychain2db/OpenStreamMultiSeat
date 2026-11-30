@@ -39,3 +39,12 @@ test('snapshots precede replacement, verifies the installed payload and rolls ba
   assert.equal((setup.match(/Check: ShouldRunOpenStreamMS;/g) || []).length, 6);
   assert.match(read('Core/Installer/messages/en.json'), /"RecoverySetupFailed": "OpenStreamMS upgrade recovery could not be completed/);
 });
+
+test('rollback refuses changes to the original uninstaller or uninstall registration', () => {
+  const recovery = read('Core/Installer/Recovery/Program.cs');
+  const recover = recovery.slice(recovery.indexOf('case ["recover-installer-upgrade"'), recovery.indexOf('case ["discard-installer-upgrade"'));
+  assert.ok(recover.indexOf('RequireUnchangedUninstallerFiles') < recover.indexOf('InstalledPayload.Restore'));
+  assert.match(recover, /RequireUnchangedUninstallerFiles\(source, target, ReadUninstallRegistration\(\)\)/);
+  assert.match(recovery, /InstalledPayload\.Snapshot\(root, pendingSnapshot, inventory, ReadUninstallRegistration\(\)\)/);
+  assert.match(read('tests/OpenStreamMS.Tests/InstalledPayloadTests.cs'), /UpgradeRollbackRequiresUnchangedUninstallerFilesAndRegistration/);
+});

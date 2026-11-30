@@ -8,6 +8,7 @@ internal static class InstalledPayload
     private const string InventoryName = "installer-files.json";
     private const string IncomingInventoryName = "upgrade-incoming.json";
     private const string UpgradeTargetName = "upgrade-target.txt";
+    private const string UpgradeUninstallName = "upgrade-uninstall.txt";
     private const int MaxInventoryBytes = 1024 * 1024;
 
     internal static void Verify(string root) => ProcessInventory(root, processFile: null);
@@ -42,7 +43,8 @@ internal static class InstalledPayload
         }
     }
 
-    internal static void Snapshot(string root, string destination, string? incomingInventory = null)
+    internal static void Snapshot(string root, string destination, string? incomingInventory = null,
+        string? uninstallRegistration = null)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
@@ -66,10 +68,16 @@ internal static class InstalledPayload
                 using var stream = OpenFile(incomingInventory);
                 CheckUpgradePaths(root, installed, ReadInventory(stream));
                 CopyVerifiedFile(stream, Path.Combine(temporary, IncomingInventoryName));
-                using var target = new FileStream(Path.Combine(temporary, UpgradeTargetName),
-                    FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                target.Write(System.Text.Encoding.UTF8.GetBytes(root));
-                target.Flush(flushToDisk: true);
+                WriteSnapshotRecord(temporary, UpgradeTargetName, root);
+                string uninstallerState = ReadUninstallerState(root, uninstallRegistration);
+                if (uninstallRegistration is not null &&
+                    (!uninstallerState.Contains(".exe ", StringComparison.Ordinal) ||
+                        !uninstallerState.Contains(".dat ", StringComparison.Ordinal)))
+                    throw new IOException("The existing Inno Setup uninstaller files could not be verified.");
+                WriteSnapshotRecord(temporary, UpgradeUninstallName, uninstallerState);
+                if (uninstallRegistration is not null &&
+                    !uninstallerState.Equals(ReadUninstallerState(root, uninstallRegistration), StringComparison.Ordinal))
+                    throw new IOException("The existing uninstall metadata changed while saving the upgrade snapshot.");
             }
             Verify(temporary);
             Directory.Move(temporary, destination);
@@ -137,14 +145,56 @@ internal static class InstalledPayload
 
     internal static void RequireUpgradeTarget(string snapshot, string destination)
     {
-        snapshot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(snapshot));
-        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
-        using var record = OpenFile(Path.Combine(snapshot, UpgradeTargetName));
-        if (record.Length is < 1 or > 131072)
-            throw new IOException("Invalid snapshot application path.");
-        using var reader = new StreamReader(record);
-        if (!reader.ReadToEnd().Equals(destination, StringComparison.OrdinalIgnoreCase))
+        if (!ReadSnapshotRecord(snapshot, UpgradeTargetName).Equals(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination)), StringComparison.OrdinalIgnoreCase))
             throw new IOException("The upgrade snapshot belongs to a different application directory.");
+    }
+
+    internal static void RequireUnchangedUninstallerFiles(string snapshot, string destination,
+        string? uninstallRegistration = null)
+    {
+        RequireUpgradeTarget(snapshot, destination);
+        string original = ReadSnapshotRecord(snapshot, UpgradeUninstallName);
+        if (!original.Contains(".exe ", StringComparison.Ordinal) ||
+            !original.Contains(".dat ", StringComparison.Ordinal) ||
+            !original.Equals(ReadUninstallerState(destination, uninstallRegistration), StringComparison.Ordinal))
+            throw new IOException("Could not establish that the original uninstall metadata is unchanged.");
+    }
+
+    private static string ReadUninstallerState(string root, string? uninstallRegistration)
+    {
+        RequireDirectoryChain(root);
+        var files = new List<string>();
+        foreach (string path in Directory.EnumerateFileSystemEntries(root, "unins*"))
+        {
+            string name = Path.GetFileName(path).ToLowerInvariant();
+            if (name.Length != 12 || !name.StartsWith("unins", StringComparison.Ordinal) ||
+                !char.IsAsciiDigit(name[5]) || !char.IsAsciiDigit(name[6]) || !char.IsAsciiDigit(name[7]) ||
+                name[8..] is not (".dat" or ".exe" or ".msg")) continue;
+            using var file = OpenFile(path);
+            files.Add(name + " " + Convert.ToHexString(SHA256.HashData(file)));
+        }
+        files.Sort(StringComparer.Ordinal);
+        if (uninstallRegistration is not null)
+            files.Add("registry " + uninstallRegistration);
+        return string.Join('\n', files);
+    }
+
+    private static void WriteSnapshotRecord(string snapshot, string name, string value)
+    {
+        using var record = new FileStream(Path.Combine(snapshot, name), FileMode.CreateNew,
+            FileAccess.Write, FileShare.None);
+        record.Write(System.Text.Encoding.UTF8.GetBytes(value));
+        record.Flush(flushToDisk: true);
+    }
+
+    private static string ReadSnapshotRecord(string snapshot, string name)
+    {
+        using var record = OpenFile(Path.Combine(snapshot, name));
+        if (record.Length > 262144)
+            throw new IOException("Invalid upgrade snapshot metadata length.");
+        using var reader = new StreamReader(record);
+        return reader.ReadToEnd();
     }
 
     private static bool IsIntroducedFile(string target, string digest)
@@ -233,6 +283,7 @@ internal static class InstalledPayload
             if (relative.Equals(InventoryName, StringComparison.OrdinalIgnoreCase) ||
                 relative.Equals(IncomingInventoryName, StringComparison.OrdinalIgnoreCase) ||
                 relative.Equals(UpgradeTargetName, StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals(UpgradeUninstallName, StringComparison.OrdinalIgnoreCase) ||
                 relative.Equals("service.config.json", StringComparison.OrdinalIgnoreCase) ||
                 digest.Length != 64 || !digest.All(Uri.IsHexDigit))
                 throw new IOException("Invalid installer file inventory entry.");

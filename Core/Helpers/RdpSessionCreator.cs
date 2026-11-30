@@ -1421,23 +1421,6 @@ $dmVerify.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dmVerify)
             return unlocked;
         }
 
-        /// <summary>
-        /// Desactiva el auto-bloqueo por inactividad a nivel maquina para que la sesion
-        /// del stream no caiga al lock screen (causa de "Failed to Open Input Desktop
-        /// [0x5]" → encode por software). Idempotente.
-        /// <list type="bullet">
-        ///   <item>InactivityTimeoutSecs=0 → "Limite de inactividad de la maquina" = 0
-        ///         = nunca bloquea por idle (machine-wide, aplica al stream user).</item>
-        ///   <item>DisableLockWorkstation=1 → impide el bloqueo manual/programatico.</item>
-        /// </list>
-        /// </summary>
-        public static void PreventSessionLock()
-        {
-            const string system = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-            WriteRegistry(system, "InactivityTimeoutSecs", 0, RegistryValueKind.DWord);
-            WriteRegistry(system, "DisableLockWorkstation", 1, RegistryValueKind.DWord);
-        }
-
         // ── Escritorio Remoto nativo (reemplazo casero de RDPWrapper) ─────────────
 
         /// <summary>

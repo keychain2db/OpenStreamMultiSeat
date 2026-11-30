@@ -304,8 +304,8 @@ is on. A *shared* seat keeps streaming, so the same desktop can be used at the d
   from the dashboard.
 - **Only the console can shut down or restart the PC.** Users of exclusive seats lose the shutdown
   right and the power options; remote sessions and shared seats keep them.
-- While any seat is on, the console **can't be locked** (<kbd>Win</kbd>+<kbd>L</kbd>), because that
-  would black out every seat monitor.
+- The console remains lockable (<kbd>Win</kbd>+<kbd>L</kbd>) even with seats active. Windows may hide
+  their presentation windows while the console is locked; the product does not disable workstation locking.
 - **Disconnect** inside a seat turns the seat off until it is started again from OpenStreamMS, and the
   session goes straight back to Moonlight.
 
@@ -405,7 +405,7 @@ OpenStreamMS.exe  (Windows Service, SYSTEM)
 │   ├── SeatHid.cs           — HID report descriptor parser → mouse events and scancodes
 │   ├── SeatIdentify.cs      — Monitor logo, audio chime and pressed-device highlight
 │   ├── DisplayTopology.cs   — Turns seat monitors on/off (CCD)
-│   └── ConsoleLockGuard.cs  — Keeps the console from locking while seats are on
+│   └── ConsoleLockGuard.cs  — Reports evidence of legacy console lock policy changes
 └── Api/
     ├── SeatEndpoints.cs         — REST endpoints (/api/seats/*)
     ├── SessionEndpoints.cs      — REST endpoints (/api/sessions/*)

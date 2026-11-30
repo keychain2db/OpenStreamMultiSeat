@@ -357,9 +357,8 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             //    Y sus mandos: fuera de Windows (WinUSB) y a la sesión como mando virtual OsmsPad.
             CaptureGamepads(seat, activeSession, session.RdpSessionId);
 
-            // La consola no puede bloquearse mientras haya puestos: su pantalla de bloqueo
-            // taparía también los monitores de los puestos.
-            ConsoleLockGuard.Engage();
+            // El bloqueo de la consola puede tapar los monitores de los puestos;
+            // no deshabilitar las políticas de bloqueo del usuario para evitarlo.
 
             // El botón Guía de cualquier mando abre la Game Bar en todas las sesiones: se apaga
             // para la del puesto y la de la consola mientras el puesto esté encendido.
@@ -817,8 +816,8 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// <summary>
     /// Pide la contraseña al encender: puesto exclusivo con un usuario normal de Windows que no
     /// es el de la consola. Con usuario aislado/efímero no hay contraseña que pedir; si la sesión
-    /// no es exclusiva se comparte con Moonlight y no se bloquea; y el usuario de la consola no
-    /// se puede bloquear (ConsoleLockGuard se lo impide mientras haya puestos).
+    /// no es exclusiva se comparte con Moonlight y no se bloquea; tampoco se bloquea
+    /// automáticamente al usuario de consola, que conserva sus políticas de bloqueo.
     /// </summary>
     private bool RequiresLogin(Seat seat, StreamSession session) =>
         seat.ExclusiveSession && !session.Isolated && !UsesConsoleUser(seat.SessionId);

@@ -86,7 +86,7 @@ test('Apollo companion commit and tree agree across runtime, staging and notices
   assert.ok(stage.includes("$companionTree = '" + tree + "'"));
   assert.ok(verifier.includes("manifest.companionCommit, '" + commit + "'"));
   assert.ok(verifier.includes("manifest.companionTree, '" + tree + "'"));
-  assert.ok(notices.includes('clean companion `' + commit + '` (tree `' + tree + '`)'));
+  assert.ok(notices.includes('feature companion `' + commit + '` (tree `' + tree + '`)'));
 });
 test('staging and runtime require the same reviewed companion contract',()=>{
   for (const file of ['Core/Helpers/ApolloPayload.cs','Core/Installer/Stage-Apollo.ps1','tests/verify-apollo-package.cjs']) {

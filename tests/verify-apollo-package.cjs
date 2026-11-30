@@ -7,8 +7,8 @@ const crypto = require('node:crypto');
 function verifyApolloPackage(root) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'apollo-payload.json'), 'utf8'));
   assert.equal(manifest.upstreamCommit, 'adc5c5a0bd80831ce495434bb16aee2cd4175fb8');
-  assert.equal(manifest.companionCommit, 'ce4e9734cc2835269d55c0822d7ab1ca3b684fd1', 'Apollo companion commit mismatch');
-  assert.equal(manifest.companionTree, 'd72de69925fda22356436b018f2e42fd09089a07', 'Apollo companion tree mismatch');
+  assert.equal(manifest.companionCommit, 'd7dc576b77acfecd18c12558c29b111a30fc8918', 'Apollo companion commit mismatch');
+  assert.equal(manifest.companionTree, '6a907857dba9da8857bb9ab3a3540043829c6ba3', 'Apollo companion tree mismatch');
   assert.equal(manifest.integrationContract, 'remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing');
   assert.ok(manifest.files && typeof manifest.files === 'object' && !Array.isArray(manifest.files),
     'Invalid Apollo payload file inventory');

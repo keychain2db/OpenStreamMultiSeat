@@ -9,7 +9,7 @@ remains under its own license; the full license text ships next to the binaries.
 
 | Component | Version | License | License file | Source code |
 |---|---|---|---|---|
-| [Apollo](https://github.com/ClassicOldSong/Apollo) | clean companion `ce4e9734cc2835269d55c0822d7ab1ca3b684fd1` (tree `d72de69925fda22356436b018f2e42fd09089a07`), based on upstream `adc5c5a0bd80831ce495434bb16aee2cd4175fb8` | GPL-3.0 | `Apollo/LICENSE` (staged build) | https://github.com/ClassicOldSong/Apollo/tree/adc5c5a0bd80831ce495434bb16aee2cd4175fb8 |
+| [Apollo](https://github.com/ClassicOldSong/Apollo) | feature companion `d7dc576b77acfecd18c12558c29b111a30fc8918` (tree `6a907857dba9da8857bb9ab3a3540043829c6ba3`), based on upstream `adc5c5a0bd80831ce495434bb16aee2cd4175fb8`; exact fork revision [d7dc576](https://github.com/keychain2db/Apollo/commit/d7dc576b77acfecd18c12558c29b111a30fc8918) | GPL-3.0 | `Apollo/LICENSE` (staged build) | https://github.com/ClassicOldSong/Apollo/tree/adc5c5a0bd80831ce495434bb16aee2cd4175fb8 |
 | [FreeRDP](https://github.com/FreeRDP/FreeRDP), [SlimFreeRDP](https://github.com/mlopezsegura/SlimFreeRDP) build: `wfreerdp.exe` only, static, with the patch in `FreeRDP/patches` | 3.33.0 (SlimFreeRDP `v3.33.0-slim.1`) | Apache-2.0 | `FreeRDP/LICENSE.txt` | https://github.com/mlopezsegura/SlimFreeRDP/tree/v3.33.0-slim.1 |
 | [OpenSSL](https://www.openssl.org) (statically linked into `wfreerdp.exe`) | 3.6.5 | Apache-2.0 | `FreeRDP/LICENSE.txt` | https://github.com/openssl/openssl/tree/openssl-3.6.5 |
 | [zlib](https://zlib.net) (when distributed with Apollo) | build-specific | zlib | license from corresponding Apollo build | https://github.com/madler/zlib |

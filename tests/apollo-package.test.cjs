@@ -20,8 +20,8 @@ function fixture(t, omit = []) {
   }
   fs.writeFileSync(path.join(root, 'apollo-payload.json'), JSON.stringify({
     upstreamCommit: 'adc5c5a0bd80831ce495434bb16aee2cd4175fb8',
-    companionCommit: 'ce4e9734cc2835269d55c0822d7ab1ca3b684fd1',
-    companionTree: 'd72de69925fda22356436b018f2e42fd09089a07',
+    companionCommit: 'd7dc576b77acfecd18c12558c29b111a30fc8918',
+    companionTree: '6a907857dba9da8857bb9ab3a3540043829c6ba3',
     integrationContract: 'remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing', files,
   }));
   return root;

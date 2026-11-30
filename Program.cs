@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using OpenStreamMS.Core.Api;
 using OpenStreamMS.Core.Helpers;
 using OpenStreamMS.Services;
@@ -468,7 +468,7 @@ static bool IsConsoleLocal(HttpContext ctx)
     var host = ctx.Request.Host.Host.ToLowerInvariant();
     if (host is not ("localhost" or "127.0.0.1" or "[::1]" or "::1")) return false;
     var conn = ctx.Connection;
-    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalPort);
+    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalIpAddress, conn.LocalPort);
     return pid > 0 && LocalCaller.IsInConsoleSession(pid);
 }
 
@@ -485,7 +485,7 @@ static bool IsCompositeSteamRequest(HttpContext ctx)
     var host = ctx.Request.Host.Host.ToLowerInvariant();
     if (host is not ("localhost" or "127.0.0.1" or "[::1]" or "::1")) return false;
     var conn = ctx.Connection;
-    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalPort);
+    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalIpAddress, conn.LocalPort);
     if (pid <= 0 || LocalCaller.SessionOf(pid) is not { } windowsSession) return false;
     return ctx.RequestServices.GetRequiredService<StreamSessionService>().IsCompositeWindowsSession(compositeId, windowsSession);
 }
@@ -509,7 +509,7 @@ static bool IsHudRequest(HttpContext ctx, out uint windowsSession)
     var host = ctx.Request.Host.Host.ToLowerInvariant();
     if (host is not ("localhost" or "127.0.0.1" or "[::1]" or "::1")) return false;
     var conn = ctx.Connection;
-    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalPort);
+    int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalIpAddress, conn.LocalPort);
     if (pid <= 0 || LocalCaller.SessionOf(pid) is not { } ws) return false;
     if (!ctx.RequestServices.GetRequiredService<StreamSessionService>().IsRunningWindowsSession(ws)) return false;
     windowsSession = ws;

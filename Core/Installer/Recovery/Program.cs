@@ -36,8 +36,16 @@ try
                 break;
             RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(source));
             RecoverySecurity.RequireInstallerApplicationTree(target);
-            InstalledPayload.RequireUnchangedUninstallerFiles(source, target, ReadUninstallRegistration());
-            InstalledPayload.Restore(source, target, reconcileUpgrade: true);
+            try
+            {
+                InstalledPayload.VerifyUpgradePayload(source, target);
+            }
+            catch (IOException)
+            {
+                InstalledPayload.RequireUnchangedUninstallerFiles(source, target, ReadUninstallRegistration());
+                InstalledPayload.Restore(source, target, reconcileUpgrade: true);
+            }
+            InstalledPayload.RetireUpgradeSnapshot(source, target);
             break;
         case ["discard-installer-upgrade", var target]:
             string pending = GetInstallerSnapshotPath();
@@ -45,8 +53,7 @@ try
                 break;
             RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(pending));
             RecoverySecurity.RequireInstallerApplicationTree(target);
-            InstalledPayload.RequireUpgradeTarget(pending, target);
-            Directory.Delete(pending, recursive: true);
+            InstalledPayload.RetireUpgradeSnapshot(pending, target);
             break;
         case ["restore", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target);

@@ -140,6 +140,23 @@ public sealed class InstalledPayloadTests : IDisposable
     }
 
     [Fact]
+    public void PendingUpgradeIsFinalizedOnlyWhenAllIncomingBytesAreInstalled()
+    {
+        WriteInventory(Executable, Assembly);
+        string manifest = Path.Combine(Root, "installer-files.json");
+        string snapshot = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, snapshot, manifest);
+
+        InstalledPayload.VerifyUpgradePayload(snapshot, Root);
+        File.AppendAllText(Path.Combine(Root, Assembly), "partial upgrade");
+        Assert.Throws<IOException>(() => InstalledPayload.VerifyUpgradePayload(snapshot, Root));
+        File.WriteAllBytes(Path.Combine(Root, Assembly), [1, 2, 3]);
+
+        InstalledPayload.RetireUpgradeSnapshot(snapshot, Root);
+        Assert.False(Directory.Exists(snapshot));
+    }
+
+    [Fact]
     public void VerifiesExactApplicationBytesWhileIgnoringMutableConfiguration()
     {
         WriteInventory(Executable, Assembly);

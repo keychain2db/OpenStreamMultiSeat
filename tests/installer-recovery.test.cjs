@@ -44,6 +44,8 @@ test('rollback refuses changes to the original uninstaller or uninstall registra
   const recovery = read('Core/Installer/Recovery/Program.cs');
   const recover = recovery.slice(recovery.indexOf('case ["recover-installer-upgrade"'), recovery.indexOf('case ["discard-installer-upgrade"'));
   assert.ok(recover.indexOf('RequireUnchangedUninstallerFiles') < recover.indexOf('InstalledPayload.Restore'));
+  assert.ok(recover.indexOf('VerifyUpgradePayload') < recover.indexOf('RequireUnchangedUninstallerFiles'));
+  assert.ok(recover.indexOf('RetireUpgradeSnapshot') > recover.indexOf('InstalledPayload.Restore'));
   assert.match(recover, /RequireUnchangedUninstallerFiles\(source, target, ReadUninstallRegistration\(\)\)/);
   assert.match(recovery, /InstalledPayload\.Snapshot\(root, pendingSnapshot, inventory, ReadUninstallRegistration\(\)\)/);
   assert.match(read('tests/OpenStreamMS.Tests/InstalledPayloadTests.cs'), /UpgradeRollbackRequiresUnchangedUninstallerFilesAndRegistration/);

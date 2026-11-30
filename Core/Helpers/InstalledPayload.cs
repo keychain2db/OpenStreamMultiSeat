@@ -150,6 +150,35 @@ internal static class InstalledPayload
             throw new IOException("The upgrade snapshot belongs to a different application directory.");
     }
 
+    internal static void VerifyUpgradePayload(string snapshot, string destination)
+    {
+        RequireUpgradeTarget(snapshot, destination);
+        using var expected = OpenFile(Path.Combine(snapshot, IncomingInventoryName));
+        var expectedFiles = ReadInventory(expected);
+        var actualFiles = ProcessInventory(destination, processFile: null);
+        if (expectedFiles.Count != actualFiles.Count || expectedFiles.Any(entry =>
+            !actualFiles.TryGetValue(entry.Key, out string? digest) ||
+            !digest.Equals(entry.Value, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("The installed payload does not match the pending upgrade inventory.");
+    }
+
+    internal static void RetireUpgradeSnapshot(string snapshot, string destination)
+    {
+        RequireUpgradeTarget(snapshot, destination);
+        string retired = Path.Combine(Path.GetDirectoryName(snapshot)!,
+            "Retired-" + Guid.NewGuid().ToString("N"));
+        // Remove the pending name atomically before recursively deleting its contents.
+        Directory.Move(snapshot, retired);
+        try
+        {
+            Directory.Delete(retired, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Could not remove the retired upgrade snapshot: " + ex.Message);
+        }
+    }
+
     internal static void RequireUnchangedUninstallerFiles(string snapshot, string destination,
         string? uninstallRegistration = null)
     {

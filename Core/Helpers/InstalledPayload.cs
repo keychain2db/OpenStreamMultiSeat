@@ -8,7 +8,7 @@ internal static class InstalledPayload
     private const string InventoryName = "installer-files.json";
     private const int MaxInventoryBytes = 1024 * 1024;
 
-    internal static void Verify(string root) => ProcessInventory(root, snapshot: null);
+    internal static void Verify(string root) => ProcessInventory(root, processFile: null);
 
     internal static void Snapshot(string root, string destination)
     {
@@ -27,7 +27,7 @@ internal static class InstalledPayload
         Directory.CreateDirectory(temporary);
         try
         {
-            ProcessInventory(root, temporary);
+            ProcessInventory(root, (file, relative) => CopyVerifiedFile(file, Path.Combine(temporary, relative)));
             Verify(temporary);
             Directory.Move(temporary, destination);
         }
@@ -38,7 +38,60 @@ internal static class InstalledPayload
         }
     }
 
-    private static void ProcessInventory(string root, string? snapshot)
+    internal static void Restore(string snapshot, string destination)
+    {
+        snapshot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(snapshot));
+        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+        if (snapshot.Equals(destination, StringComparison.OrdinalIgnoreCase) ||
+            snapshot.StartsWith(destination + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            destination.StartsWith(snapshot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The installation and its snapshot must be separate directories.");
+
+        RequireDirectoryChain(destination);
+        // Verify every source file and check every existing destination before writing.
+        ProcessInventory(snapshot, (_, relative) => CheckRestorePath(destination, relative));
+        ProcessInventory(snapshot, (file, relative) =>
+        {
+            string target = CheckRestorePath(destination, relative);
+            string temporary = Path.Combine(Path.GetDirectoryName(target)!,
+                ".openstreamms-restore-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                CopyVerifiedFile(file, temporary);
+                File.Move(temporary, target, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+        });
+        Verify(destination);
+    }
+
+    private static string CheckRestorePath(string root, string relative)
+    {
+        string entry = root;
+        string[] segments = relative.Split(Path.DirectorySeparatorChar);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            entry = Path.Combine(entry, segments[i]);
+            try
+            {
+                RequireEntry(entry, directory: i < segments.Length - 1);
+            }
+            catch (FileNotFoundException)
+            {
+                // A new target file or directory is allowed when its ancestors are safe.
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // Earlier missing segments will be created by the copy.
+            }
+        }
+        return entry;
+    }
+
+    private static void ProcessInventory(string root, Action<FileStream, string>? processFile)
     {
         root = Path.GetFullPath(root);
         RequireDirectoryChain(root);
@@ -78,11 +131,11 @@ internal static class InstalledPayload
             using var input = OpenFile(entry);
             if (!Convert.ToHexString(SHA256.HashData(input)).Equals(digest, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Installed file differs from its inventory: " + relative);
-            if (snapshot is not null) CopyVerifiedFile(input, Path.Combine(snapshot, Path.Combine(segments)));
+            processFile?.Invoke(input, Path.Combine(segments));
         }
         if (!seen.Contains("OpenStreamMS.exe") || !seen.Contains("OpenStreamMS.dll"))
             throw new IOException("The installer file inventory omits the application.");
-        if (snapshot is not null) CopyVerifiedFile(stream, Path.Combine(snapshot, InventoryName));
+        processFile?.Invoke(stream, InventoryName);
     }
 
     private static void CopyVerifiedFile(FileStream source, string destination)

@@ -57,6 +57,34 @@ public sealed class InstalledPayloadTests : IDisposable
         Assert.Single(Directory.EnumerateDirectories(_work));
     }
 
+    [Fact]
+    public void RestoreReplacesChangedBytesAndPreservesUntrackedData()
+    {
+        WriteInventory(Executable, Assembly);
+        string destination = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, destination);
+        File.AppendAllText(Path.Combine(Root, Assembly), "changed");
+        File.Delete(Path.Combine(Root, Executable));
+        string config = Path.Combine(Root, "service.config.json");
+        File.WriteAllText(config, "retain");
+        InstalledPayload.Restore(destination, Root);
+        InstalledPayload.Verify(Root);
+        Assert.Equal("retain", File.ReadAllText(config));
+    }
+
+    [Fact]
+    public void InvalidSnapshotDoesNotModifyTheDestination()
+    {
+        WriteInventory(Executable, Assembly);
+        string destination = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, destination);
+        File.WriteAllText(Path.Combine(destination, Assembly), "invalid");
+        string installed = Path.Combine(Root, Executable);
+        File.WriteAllText(installed, "current");
+        Assert.Throws<IOException>(() => InstalledPayload.Restore(destination, Root));
+        Assert.Equal("current", File.ReadAllText(installed));
+    }
+
     private void WriteInventory(params string[] paths)
     {
         var bytes = new byte[] { 1, 2, 3 };

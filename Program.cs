@@ -33,10 +33,20 @@ switch (command)
         break;
     case "--verify-installed-payload":
     case "--snapshot-installed-payload":
+    case "--restore-installed-payload":
         AttachParentConsole();
         try
         {
-            if (command == "--snapshot-installed-payload")
+            if (command == "--restore-installed-payload")
+            {
+                if (args.Length != 3)
+                    throw new IOException("Specify the verified snapshot and the installed application directory.");
+                RequireAdmin();
+                DataPurge.ConfirmServiceStopped(requestStop: false);
+                InstalledPayload.Restore(args[1], args[2]);
+                Console.WriteLine("Restored and verified the snapshot application files.");
+            }
+            else if (command == "--snapshot-installed-payload")
             {
                 if (args.Length != 2)
                     throw new IOException("Specify a new installer snapshot destination.");

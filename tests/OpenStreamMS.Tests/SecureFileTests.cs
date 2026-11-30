@@ -10,14 +10,12 @@ public sealed class SecureFileTests : IDisposable
     private readonly string _dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))).FullName;
 
     [Fact]
-    public void AtomicReplacementAndBackupHaveProtectedDacls()
+    public void AtomicReplacementHasProtectedDacl()
     {
         var path = Path.Combine(_dir, "sessions.json");
         SecureFile.WriteAllText(path, "first");
         SecureFile.WriteAllText(path, "second");
-        var backup = Path.Combine(_dir, "backup.json");
-        SecureFile.Copy(path, backup);
-        foreach (var file in new[] { path, backup })
+        foreach (var file in new[] { path })
         {
             Assert.Equal("second", File.ReadAllText(file));
             var acl = new FileInfo(file).GetAccessControl();
@@ -28,15 +26,16 @@ public sealed class SecureFileTests : IDisposable
             Assert.All(acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>(),
                 rule => Assert.Contains((SecurityIdentifier)rule.IdentityReference, allowed));
         }
-        Assert.Equal(2, Directory.GetFiles(_dir).Length);
+        Assert.Single(Directory.GetFiles(_dir));
     }
 
     [Fact]
-    public void FailedBackupDoesNotReplaceDestinationOrLeaveTemporaryFile()
+    public void FailedReplacementDoesNotLeaveTemporaryFile()
     {
-        var path = Path.Combine(_dir, "backup.json");
+        var path = Path.Combine(_dir, "sessions.json");
         SecureFile.WriteAllText(path, "old");
-        Assert.ThrowsAny<IOException>(() => SecureFile.Copy(Path.Combine(_dir, "missing.json"), path));
+        using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<IOException>(() => SecureFile.WriteAllText(path, "new"));
         Assert.Equal("old", File.ReadAllText(path));
         Assert.Single(Directory.GetFiles(_dir));
     }

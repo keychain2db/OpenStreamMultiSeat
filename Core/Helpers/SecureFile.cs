@@ -53,13 +53,6 @@ namespace OpenStreamMS.Core.Helpers
             writer.Write(text);
         });
 
-        public static void Copy(string source, string destination) => WriteAtomic(destination, stream =>
-        {
-            RejectReparsePoint(source);
-            using var input = File.OpenRead(source);
-            input.CopyTo(stream);
-        });
-
         private static void WriteAtomic(string path, Action<FileStream> write)
         {
             path = Path.GetFullPath(path);

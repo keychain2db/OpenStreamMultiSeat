@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OpenStreamMS.Core.Helpers
 {
@@ -8,6 +9,7 @@ namespace OpenStreamMS.Core.Helpers
     {
         public string Username { get; set; } = "";
         public string Domain   { get; set; } = ".";
+        [JsonConverter(typeof(ProtectedSecretConverter))]
         public string Password { get; set; } = "";
     }
 
@@ -51,6 +53,7 @@ namespace OpenStreamMS.Core.Helpers
         /// <summary>Hash SHA-256 de "username:password" (minúsculas).</summary>
         public string AdminPasswordHash      { get; set; } = "";
         /// <summary>Clave secreta HMAC para firmar los tokens de sesión.</summary>
+        [JsonConverter(typeof(ProtectedSecretConverter))]
         public string AuthSecret             { get; set; } = "";
         /// <summary>
         /// Versión de las novedades del panel (WHATS_NEW_VERSION de whatsnew.js) que el administrador
@@ -77,9 +80,11 @@ namespace OpenStreamMS.Core.Helpers
         private static readonly string ConfigFile =
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "service.config.json");
 
-        public static ServiceConfig Load()
+        public static ServiceConfig Load() => Load(ConfigFile);
+
+        internal static ServiceConfig Load(string path)
         {
-            if (!File.Exists(ConfigFile))
+            if (!File.Exists(path))
             {
                 var def = new ServiceConfig
                 {
@@ -87,20 +92,28 @@ namespace OpenStreamMS.Core.Helpers
                     {
                         Username = "streamuser",
                         Domain   = ".",
-                        Password = "ChangeMe123!"
+                        Password = ""
                     },
                     SunshineExePath = Path.Combine(
                         AppDomain.CurrentDomain.BaseDirectory, "Sunshine", "sunshine.exe"),
                     RdpBackground = true,
                     VddEnabled    = false,
                 };
-                SecureFile.WriteAllText(ConfigFile, JsonSerializer.Serialize(def, JsonOpts));
-                Console.WriteLine($"[Config] Creado config por defecto en: {ConfigFile}");
+                SecureFile.WriteAllText(path, JsonSerializer.Serialize(def, JsonOpts));
+                Console.WriteLine($"[Config] Creado config por defecto en: {path}");
                 return def;
             }
 
-            var cfg = JsonSerializer.Deserialize<ServiceConfig>(File.ReadAllText(ConfigFile))
+            var json = File.ReadAllText(path);
+            var cfg = JsonSerializer.Deserialize<ServiceConfig>(json)
                       ?? throw new InvalidOperationException("Config inválida");
+            using var doc = JsonDocument.Parse(json);
+            // Solo el proceso que carga la configuración para ejecutar el servicio migra los secretos.
+            // Si DPAPI o la escritura falla, no arrancar con una configuración incompleta.
+            if (ProtectedSecretConverter.IsLegacy(doc.RootElement, nameof(AuthSecret)) ||
+                (doc.RootElement.TryGetProperty(nameof(StreamUser), out var user) &&
+                 ProtectedSecretConverter.IsLegacy(user, nameof(StreamUserConfig.Password))))
+                SecureFile.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonOpts));
 
             if (!Path.IsPathRooted(cfg.SunshineExePath))
                 cfg.SunshineExePath = Path.Combine(
@@ -142,13 +155,25 @@ namespace OpenStreamMS.Core.Helpers
             catch { /* el icono usará el puerto por defecto */ }
         }
 
+        // Los procesos de consola no deben descifrar ni migrar secretos de SYSTEM.
+        internal static string? ReadAdminUsername()
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(ConfigFile));
+            return doc.RootElement.TryGetProperty(nameof(AdminUsername), out var name) ? name.GetString() : null;
+        }
+
         public static int ReadApiPort()
         {
             try
             {
-                if (File.Exists(ConfigFile)) return Load().ApiPort;
+                if (File.Exists(ConfigFile))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(ConfigFile));
+                    if (doc.RootElement.TryGetProperty(nameof(ApiPort), out var value) && value.TryGetInt32(out var configuredPort) && configuredPort > 0)
+                        return configuredPort;
+                }
             }
-            catch (UnauthorizedAccessException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
             try
             {
                 using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(RegistryKey);

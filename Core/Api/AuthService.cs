@@ -7,7 +7,7 @@ using System.Text;
 namespace OpenStreamMS.Core.Api;
 
 /// <summary>
-/// Gestiona autenticación: hashing de contraseñas (PBKDF2), tokens de sesión (HMAC-SHA256),
+/// Gestiona autenticación: hashing de contraseñas (PBKDF2), tokens de sesión revocables,
 /// validación de credenciales desde cookie o HTTP Basic Auth y freno a la fuerza bruta.
 /// </summary>
 public static class AuthService
@@ -53,13 +53,14 @@ public static class AuthService
     private static bool VerifyPbkdf2(string stored, string password)
     {
         var parts = stored.Split('$');
-        if (parts.Length != 4 || !int.TryParse(parts[1], out var iterations) || iterations <= 0)
+        if (parts.Length != 4 || !int.TryParse(parts[1], out var iterations) || iterations is <= 0 or > 2_000_000)
             return false;
         try
         {
             var salt     = Convert.FromBase64String(parts[2]);
             var expected = Convert.FromBase64String(parts[3]);
-            var actual   = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expected.Length);
+            if (salt.Length != 16 || expected.Length != 32) return false;
+            var actual   = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, 32);
             return CryptographicOperations.FixedTimeEquals(actual, expected);
         }
         catch (FormatException) { return false; }
@@ -105,37 +106,54 @@ public static class AuthService
 
     // ── Tokens de sesión (cookie) ─────────────────────────────────────────────
 
+    private sealed record LoginSession(string Username, string CredentialStamp, DateTimeOffset Expires);
+    private const int MaxSessions = 4096;
+    private static readonly object SessionLock = new();
+    private static readonly Dictionary<string, LoginSession> Sessions = new();
+
+    private static string TokenKey(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+
+    private static string CredentialStamp(ServiceConfig config) =>
+        TokenKey(config.AdminPasswordHash + "\n" + config.AuthSecret);
+
     public static string CreateToken(ServiceConfig config, string username)
     {
-        var expiry  = DateTimeOffset.UtcNow.AddDays(TokenDays).ToUnixTimeSeconds();
-        var payload = $"{username}:{expiry}";
-        var sig     = HmacSign(payload, config.AuthSecret);
-        return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{payload}:{sig}"));
+        var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var now = DateTimeOffset.UtcNow;
+        lock (SessionLock)
+        {
+            foreach (var key in Sessions.Where(p => p.Value.Expires <= now).Select(p => p.Key).ToArray())
+                Sessions.Remove(key);
+            if (Sessions.Count >= MaxSessions)
+                Sessions.Remove(Sessions.MinBy(p => p.Value.Expires).Key);
+            Sessions.Add(TokenKey(token), new LoginSession(username, CredentialStamp(config), now.AddDays(TokenDays)));
+        }
+        return token;
     }
 
     public static bool ValidateToken(ServiceConfig config, string? token)
     {
-        if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(config.AuthSecret)) return false;
-        try
+        if (string.IsNullOrEmpty(token) || token.Length != 44 || string.IsNullOrEmpty(config.AdminUsername))
+            return false;
+        lock (SessionLock)
         {
-            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(token));
-            // format: username:expiry:signature
-            var lastColon   = decoded.LastIndexOf(':');
-            if (lastColon <= 0) return false;
-            var secondColon = decoded.LastIndexOf(':', lastColon - 1);
-            if (secondColon < 0) return false;
-
-            var sig      = decoded[(lastColon + 1)..];
-            var payload  = decoded[..lastColon];
-            var username = decoded[..secondColon];
-            var expiry   = long.Parse(decoded[(secondColon + 1)..lastColon]);
-
-            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiry) return false;
-            // Un token de un usuario anterior no vale tras cambiar el administrador.
-            if (!string.Equals(username, config.AdminUsername, StringComparison.OrdinalIgnoreCase)) return false;
-            return FixedTimeEquals(sig, HmacSign(payload, config.AuthSecret));
+            var key = TokenKey(token);
+            if (!Sessions.TryGetValue(key, out var session)) return false;
+            if (session.Expires <= DateTimeOffset.UtcNow)
+            {
+                Sessions.Remove(key);
+                return false;
+            }
+            return string.Equals(session.Username, config.AdminUsername, StringComparison.OrdinalIgnoreCase) &&
+                   FixedTimeEquals(session.CredentialStamp, CredentialStamp(config));
         }
-        catch { return false; }
+    }
+
+    public static void RevokeToken(string? token)
+    {
+        if (string.IsNullOrEmpty(token) || token.Length != 44) return;
+        lock (SessionLock) Sessions.Remove(TokenKey(token));
     }
 
     // ── HTTP ─────────────────────────────────────────────────────────────────
@@ -143,8 +161,12 @@ public static class AuthService
     private static readonly TimeSpan BasicCacheTime = TimeSpan.FromMinutes(5);
     private static readonly ConcurrentDictionary<string, DateTime> _basicCache = new();
 
+    private static string BasicCacheKey(ServiceConfig config, string authorization) =>
+        TokenKey(authorization + "\n" + config.AdminUsername + "\n" + CredentialStamp(config));
+
     public static bool IsAuthenticated(HttpContext ctx, ServiceConfig config)
     {
+        if (string.IsNullOrEmpty(config.AdminUsername)) return false;
         var request = ctx.Request;
 
         // Cookie
@@ -157,9 +179,9 @@ public static class AuthService
         if (auth.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
         {
             // PBKDF2 cuesta ~0,1 s a propósito: una credencial ya comprobada se recuerda unos
-            // minutos para no pagarlo en cada petición. La clave incluye el hash guardado, así
-            // que cambiar la contraseña invalida la caché.
-            var cacheKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(auth + "\n" + config.AdminPasswordHash)));
+            // minutos para no pagarlo en cada petición. La clave incluye la identidad y
+            // las credenciales actuales; un cambio invalida las entradas anteriores.
+            var cacheKey = BasicCacheKey(config, auth);
             if (_basicCache.TryGetValue(cacheKey, out var until) && until > DateTime.UtcNow) return true;
 
             var ip = ctx.Connection.RemoteIpAddress;
@@ -175,7 +197,7 @@ public static class AuthService
                     if (ok)
                     {
                         if (_basicCache.Count > 100) _basicCache.Clear();
-                        _basicCache[Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(auth + "\n" + config.AdminPasswordHash)))]
+                        _basicCache[BasicCacheKey(config, auth)]
                             = DateTime.UtcNow + BasicCacheTime;
                     }
                     return ok;
@@ -199,8 +221,12 @@ public static class AuthService
         });
     }
 
-    public static void ClearAuthCookie(HttpResponse response) =>
+    public static void ClearAuthCookie(HttpResponse response)
+    {
+        if (response.HttpContext.Request.Cookies.TryGetValue(CookieName, out var token))
+            RevokeToken(token);
         response.Cookies.Delete(CookieName);
+    }
 
     // ── Configuración ─────────────────────────────────────────────────────────
 
@@ -213,10 +239,4 @@ public static class AuthService
         config.Save();
     }
 
-    // ── Privado ───────────────────────────────────────────────────────────────
-
-    private static string HmacSign(string data, string secret) =>
-        Convert.ToHexString(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(secret),
-            Encoding.UTF8.GetBytes(data))).ToLower();
 }

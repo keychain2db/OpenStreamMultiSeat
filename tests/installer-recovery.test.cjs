@@ -20,8 +20,22 @@ test('the installer builds and verifies its recovery helper before Inno Setup', 
 
 test('the installer does not restart the service after file replacement has begun', () => {
   const setup = read('Core/Installer/setup.iss');
-  assert.match(setup, /if CurStep = ssInstall then InstallFilesStarted := True;[\s\S]*?if CurStep = ssPostInstall then InstallFinished := True;/);
+  assert.match(setup, /if CurStep = ssInstall then InstallFilesStarted := True;[\s\S]*?if CurStep = ssPostInstall then\s+begin\s+InstallFinished := True;/);
   const recover = setup.slice(setup.indexOf('procedure DeinitializeSetup'), setup.indexOf('function NeedRestart'));
-  assert.match(recover, /if InstallFilesStarted then\s+begin\s+Log\('OpenStreamMS files may have been replaced[\s\S]*?Exit;\s+end;/);
+  assert.match(recover, /if InstallFilesStarted then\s+begin\s+if not RecoverInstallerUpgrade then[\s\S]*?Exit;\s+end;/);
   assert.ok(recover.indexOf('if InstallFilesStarted then') < recover.indexOf("'start \"{#AppService}\"'"));
+});
+
+test('snapshots precede replacement, verifies the installed payload and rolls back failures', () => {
+  const setup = read('Core/Installer/setup.iss');
+  assert.match(setup, /Source: "publish\\installer-files\.json"; DestName: "OpenStreamMS\.UpgradeInventory\.json"; Flags: dontcopy/);
+  const prepare = setup.slice(setup.indexOf('function PrepareToInstall'), setup.indexOf('procedure CurStepChanged'));
+  assert.ok(prepare.indexOf("RunInstallerRecovery('recover-installer-upgrade')") < prepare.indexOf("RunInstallerRecovery('save-installer-upgrade')"));
+  assert.match(prepare, /if FileExists\(ExpandConstant\('\{app\}\\installer-files\.json'\)\)[\s\S]*?UpgradeSnapshotSaved := True;/);
+  const postInstall = setup.slice(setup.indexOf('procedure CurStepChanged'), setup.indexOf('function GetCustomSetupExitCode'));
+  assert.match(postInstall, /CurStep = ssPostInstall[\s\S]*?if not RunInstallerRecovery\('verify'\)[\s\S]*?if UpgradeSnapshotSaved[\s\S]*?RecoverInstallerUpgrade/);
+  assert.match(postInstall, /CurStep = ssDone[\s\S]*?RunInstallerRecovery\('discard-installer-upgrade'\)/);
+  assert.match(setup, /function ShouldRunOpenStreamMS\(\): Boolean;[\s\S]*?Result := not RecoveryFailed;/);
+  assert.equal((setup.match(/Check: ShouldRunOpenStreamMS;/g) || []).length, 6);
+  assert.match(read('Core/Installer/messages/en.json'), /"RecoverySetupFailed": "OpenStreamMS upgrade recovery could not be completed/);
 });

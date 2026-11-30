@@ -14,6 +14,9 @@ try
         case ["check-upgrade", var root, var inventory]:
             InstalledPayload.CheckUpgrade(root, inventory);
             break;
+        case ["prepare-upgrade-root"]:
+            Console.WriteLine(SecureFile.EnsureInstallerRecoveryDirectory());
+            break;
         case ["snapshot-upgrade", var root, var destination, var inventory]:
             InstalledPayload.Snapshot(root, destination, inventory);
             break;
@@ -24,7 +27,7 @@ try
             InstalledPayload.Restore(snapshot, target);
             break;
         default:
-            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | snapshot <root> <destination> | restore <snapshot> <target> | snapshot-upgrade <root> <destination> <incoming-inventory> | restore-upgrade <snapshot> <target>");
+            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | prepare-upgrade-root | snapshot <root> <destination> | restore <snapshot> <target> | snapshot-upgrade <root> <destination> <incoming-inventory> | restore-upgrade <snapshot> <target>");
             return 2;
     }
     return 0;

@@ -15,5 +15,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../Helpers/InstalledPayload.cs" Link="InstalledPayload.cs" />
+    <Compile Include="../../Helpers/SecureFile.cs" Link="SecureFile.cs" />
   </ItemGroup>
 </Project>

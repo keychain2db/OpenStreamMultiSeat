@@ -15,7 +15,18 @@ foreach ($d in $dependencies) {
     $dest = Join-Path $OutDir $d.FileName
     $temp = Join-Path $OutDir ('.download-' + [Guid]::NewGuid().ToString('N') + '.exe')
     try {
-        Invoke-WebRequest $d.Url -OutFile $temp -UseBasicParsing
+        # A cached GitHub release redirect can contain an expired signed URL.
+        # Request a fresh redirect once on HTTP 618; never retry integrity failures.
+        try {
+            Invoke-WebRequest $d.Url -OutFile $temp -UseBasicParsing
+        } catch {
+            $response = $_.Exception.Response
+            if ($null -eq $response -or [int]$response.StatusCode -ne 618) { throw }
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+            $separator = if ($d.Url.Contains('?')) { '&' } else { '?' }
+            $retryUrl = $d.Url + $separator + 'osms_retry=' + [Guid]::NewGuid().ToString('N')
+            Invoke-WebRequest $retryUrl -OutFile $temp -UseBasicParsing
+        }
         if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $d.Sha256) {
             throw "SHA-256 no coincide: $($d.FileName)"
         }

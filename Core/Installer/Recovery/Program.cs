@@ -14,11 +14,17 @@ try
         case ["check-upgrade", var root, var inventory]:
             InstalledPayload.CheckUpgrade(root, inventory);
             break;
+        case ["snapshot-upgrade", var root, var destination, var inventory]:
+            InstalledPayload.Snapshot(root, destination, inventory);
+            break;
+        case ["restore-upgrade", var snapshot, var target]:
+            InstalledPayload.Restore(snapshot, target, reconcileUpgrade: true);
+            break;
         case ["restore", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target);
             break;
         default:
-            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | snapshot <root> <destination> | restore <snapshot> <target>");
+            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | snapshot <root> <destination> | restore <snapshot> <target> | snapshot-upgrade <root> <destination> <incoming-inventory> | restore-upgrade <snapshot> <target>");
             return 2;
     }
     return 0;

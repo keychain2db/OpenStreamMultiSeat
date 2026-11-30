@@ -25,6 +25,9 @@ public sealed class InstalledPayloadTests : IDisposable
         File.WriteAllText(untracked, "leave intact");
         Assert.Contains("untracked file", Assert.Throws<IOException>(() =>
             InstalledPayload.CheckUpgrade(Root, incoming)).Message);
+        string snapshot = Path.Combine(_work, "snapshot");
+        Assert.Throws<IOException>(() => InstalledPayload.Snapshot(Root, snapshot, incoming));
+        Assert.False(Directory.Exists(snapshot));
         Assert.Equal("leave intact", File.ReadAllText(untracked));
     }
 
@@ -36,6 +39,47 @@ public sealed class InstalledPayloadTests : IDisposable
         WriteManifest(incoming, [Executable, Assembly, "assets/new.dll"]);
         File.WriteAllText(Path.Combine(Root, "assets"), "leave intact");
         Assert.Throws<IOException>(() => InstalledPayload.CheckUpgrade(Root, incoming));
+    }
+
+    [Fact]
+    public void UpgradeRestoreRemovesOnlyVerifiedNewFilesAndCanBeRetried()
+    {
+        WriteInventory(Executable, Assembly);
+        string manifest = Path.Combine(_work, "incoming.json");
+        WriteManifest(manifest, [Executable, Assembly, "assets/new.dll", "assets/never-copied.dll"]);
+        string snapshot = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, snapshot, manifest);
+        File.Delete(manifest);
+        string assets = Directory.CreateDirectory(Path.Combine(Root, "assets")).FullName;
+        string added = Path.Combine(assets, "new.dll");
+        File.WriteAllBytes(added, [1, 2, 3]);
+        string other = Path.Combine(assets, "user.txt");
+        File.WriteAllText(other, "retain");
+        File.WriteAllText(Path.Combine(Root, Assembly), "replaced");
+
+        InstalledPayload.Restore(snapshot, Root, reconcileUpgrade: true);
+        InstalledPayload.Restore(snapshot, Root, reconcileUpgrade: true);
+        Assert.False(File.Exists(added));
+        Assert.Equal("retain", File.ReadAllText(other));
+        InstalledPayload.Verify(Root);
+    }
+
+    [Fact]
+    public void UpgradeRestoreRefusesUnexpectedNewBytesBeforeModifyingFiles()
+    {
+        WriteInventory(Executable, Assembly);
+        string manifest = Path.Combine(_work, "incoming.json");
+        WriteManifest(manifest, [Executable, Assembly, "new.dll"]);
+        string snapshot = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, snapshot, manifest);
+        string added = Path.Combine(Root, "new.dll");
+        string assembly = Path.Combine(Root, Assembly);
+        File.WriteAllText(added, "unknown");
+        File.WriteAllText(assembly, "replaced");
+
+        Assert.Throws<IOException>(() => InstalledPayload.Restore(snapshot, Root, reconcileUpgrade: true));
+        Assert.Equal("unknown", File.ReadAllText(added));
+        Assert.Equal("replaced", File.ReadAllText(assembly));
     }
 
     [Fact]

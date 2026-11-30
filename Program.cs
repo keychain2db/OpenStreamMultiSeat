@@ -35,7 +35,7 @@ switch (command)
         // Desinstalación con "borrar todos los datos": lo que queda fuera de la carpeta del programa.
         AttachParentConsole();
         RequireAdmin();
-        RunSc($"stop \"{ServiceName}\"");   // que no vuelva a crear lo que se borra
+        RunSc("stop", ServiceName);   // que no vuelva a crear lo que se borra
         Environment.Exit(OpenStreamMS.Core.Helpers.DataPurge.Run());
         break;
     case "--tray":
@@ -545,8 +545,22 @@ static void Install(bool silent = false)
         Console.WriteLine();
     }
 
-    RunSc($"create \"{ServiceName}\" binPath= \"{exePath} --run\" start= auto DisplayName= \"{ServiceDisplay}\"");
-    RunSc($"description \"{ServiceName}\" \"{ServiceDesc}\"");
+    string? registeredImage = ReadServiceImage();
+    if (registeredImage is null)
+    {
+        RequireSc("create", ServiceName, "binPath=", ServiceImagePath.Command(exePath),
+            "start=", "auto", "DisplayName=", ServiceDisplay);
+    }
+    else
+    {
+        if (!ServiceImagePath.CanUpgrade(registeredImage, exePath))
+            throw new InvalidOperationException("The registered OpenStreamMS service points to a different installation.");
+        if (!ServiceImagePath.Matches(registeredImage, exePath))
+            RequireSc("config", ServiceName, "binPath=", ServiceImagePath.Command(exePath));
+    }
+    if (ReadServiceImage() is not { } installedImage || !ServiceImagePath.Matches(installedImage, exePath))
+        throw new InvalidOperationException("Could not verify the registered OpenStreamMS service image.");
+    RequireSc("description", ServiceName, ServiceDesc);
 
     var apiPort = ServiceConfig.Load().ApiPort;
     AddApiFirewallRule(apiPort);
@@ -593,7 +607,10 @@ static void Install(bool silent = false)
         var answer = Console.ReadLine()?.Trim().ToUpperInvariant();
         if (answer is "" or "Y" or "S")
         {
-            RunSc($"start \"{ServiceName}\"");
+            const int ServiceAlreadyRunning = 1056;
+            int result = RunSc("start", ServiceName);
+            if (result is not (0 or ServiceAlreadyRunning))
+                throw new InvalidOperationException($"Could not start the registered OpenStreamMS service ({result}).");
             Console.WriteLine("[Install] Service started.");
         }
         else
@@ -609,10 +626,10 @@ static void Uninstall(bool silent = false)
 {
     RequireAdmin();
     if (!silent) Console.WriteLine("[Uninstall] Stopping service...");
-    RunSc($"stop \"{ServiceName}\"");
+    RunSc("stop", ServiceName);
     Thread.Sleep(2000);
     if (!silent) Console.WriteLine("[Uninstall] Deleting service...");
-    RunSc($"delete \"{ServiceName}\"");
+    RunSc("delete", ServiceName);
     if (!silent) Console.WriteLine("[Uninstall] Service deleted.");
 
     RemoveApiFirewallRule();
@@ -689,25 +706,44 @@ static void RunNetsh(string args)
     Task.WaitAll([out_, err_], 2_000);
 }
 
-static void RunSc(string scArgs)
+static string? ReadServiceImage()
 {
-    var psi = new ProcessStartInfo("sc.exe", scArgs)
+    using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\{ServiceName}");
+    if (key is null) return null;
+    return key.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string { Length: > 0 } image
+        ? image : throw new InvalidOperationException("The registered OpenStreamMS service image could not be read.");
+}
+
+static void RequireSc(params string[] arguments)
+{
+    int result = RunSc(arguments);
+    if (result != 0)
+        throw new InvalidOperationException($"OpenStreamMS service command '{arguments[0]}' failed ({result}).");
+}
+
+static int RunSc(params string[] arguments)
+{
+    var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"))
     {
         UseShellExecute        = false,
         RedirectStandardOutput = true,
         RedirectStandardError  = true,
         CreateNoWindow         = true,
     };
+    foreach (string argument in arguments)
+        psi.ArgumentList.Add(argument);
     using var p = Process.Start(psi)!;
     // Leer la salida mientras corre: si nadie vacía la tubería y se llena, el proceso no termina.
     var outTask = p.StandardOutput.ReadToEndAsync();
     var errTask = p.StandardError.ReadToEndAsync();
-    if (!p.WaitForExit(60_000)) { try { p.Kill(true); } catch { } }
+    bool exited = p.WaitForExit(60_000);
+    if (!exited) { try { p.Kill(true); } catch { } }
     Task.WaitAll([outTask, errTask], 2_000);
     var out_ = outTask.IsCompletedSuccessfully ? outTask.Result.Trim() : "";
     var err_ = errTask.IsCompletedSuccessfully ? errTask.Result.Trim() : "";
     if (!string.IsNullOrEmpty(out_)) Console.WriteLine(out_);
     if (!string.IsNullOrEmpty(err_)) Console.WriteLine(err_);
+    return exited ? p.ExitCode : -1;
 }
 
 static void RequireAdmin()

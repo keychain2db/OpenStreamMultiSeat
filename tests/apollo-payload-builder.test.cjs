@@ -10,8 +10,8 @@ test('Apollo payload builder binds runtime files to the feature-enabled exact Re
   const builder = read('Core/Installer/Build-Apollo-Payload.ps1');
   for (const invariant of [
     'adc5c5a0bd80831ce495434bb16aee2cd4175fb8',
-    '28771717eecd9f84ebf113b642837d1db3618b49',
-    '1dd6afbb4dc1cca57ae059ecdef9d7300edfbb5f',
+    '73f805cd03cefd30cfbdde4cf5932b46413ae845',
+    '76ef195d35feb59ad805a59afe1c7156702cacbe',
     'CMAKE_BUILD_TYPE:STRING=Release',
     'BUILD_TESTS:BOOL=ON',
     'APOLLO_REMOTEIDD:BOOL=ON',

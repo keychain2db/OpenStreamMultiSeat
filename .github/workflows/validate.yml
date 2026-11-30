@@ -115,7 +115,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: keychain2db/Apollo
-          ref: 28771717eecd9f84ebf113b642837d1db3618b49
+          ref: 73f805cd03cefd30cfbdde4cf5932b46413ae845
           path: apollo-source
           fetch-depth: 0
           submodules: recursive
@@ -123,8 +123,8 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          test "$(git -C apollo-source rev-parse HEAD)" = 28771717eecd9f84ebf113b642837d1db3618b49
-          test "$(git -C apollo-source rev-parse HEAD^{tree})" = 1dd6afbb4dc1cca57ae059ecdef9d7300edfbb5f
+          test "$(git -C apollo-source rev-parse HEAD)" = 73f805cd03cefd30cfbdde4cf5932b46413ae845
+          test "$(git -C apollo-source rev-parse HEAD^{tree})" = 76ef195d35feb59ad805a59afe1c7156702cacbe
           git -C apollo-source merge-base --is-ancestor adc5c5a0bd80831ce495434bb16aee2cd4175fb8 HEAD
           submodules="$(git -C apollo-source submodule status --recursive)"
           printf '%s\n' "$submodules"

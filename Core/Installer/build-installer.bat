@@ -51,7 +51,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: Instaladores firmados de ViGEmBus y HidHide (ultima release de GitHub): --install
+:: Instaladores firmados de ViGEmBus y HidHide (version y SHA-256 fijados): --install
 :: los ejecuta en silencio si faltan, sin depender de tener internet al instalar.
 echo [2c/3] Descargando drivers (ViGEmBus, HidHide)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0download-drivers.ps1" -OutDir "%PUBLISH_DIR%\drivers"

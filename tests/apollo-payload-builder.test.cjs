@@ -29,9 +29,12 @@ test('Apollo payload builder binds runtime files to the feature-enabled exact Re
 
 test('Windows installer CI stages and packages only the verified Apollo artifact', () => {
   const workflow = read('.github/workflows/validate.yml');
+  const companion = workflow.slice(workflow.indexOf('  apollo-companion:'), workflow.indexOf('  windows-installer:'));
   const installer = workflow.slice(workflow.indexOf('  windows-installer:'), workflow.indexOf('  portable:'));
   assert.match(workflow, /Build-Apollo-Payload\.ps1/);
   assert.match(workflow, /name: apollo-pinned-runtime/);
+  assert.ok([...companion.matchAll(/- uses: actions\/checkout@v4/g)].length >= 2,
+    'Apollo packaging needs separate checkouts for OpenStreamMS scripts and pinned Apollo source');
   assert.match(installer, /needs: apollo-companion/);
   assert.match(installer, /actions\/download-artifact@v4/);
   assert.match(installer, /Stage-Apollo\.ps1/);

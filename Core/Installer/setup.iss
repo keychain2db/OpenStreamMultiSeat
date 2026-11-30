@@ -70,6 +70,8 @@ Name: "startservice"; Description: "{cm:TaskStartService}"; GroupDescription: "{
 ; RemoteIdd (pantalla de los puestos) no es una tarea: se instala siempre (ver [Run], 1b).
 
 [Files]
+; Recover with the Setup-owned helper from the protected temporary directory.
+Source: "Recovery\bin\installer\OpenStreamMS.Recovery.exe"; Flags: dontcopy
 ; Toda la salida de dotnet publish (runtime incluido)
 Source: "publish\*"; DestDir: "{app}"; Excludes: "service.config.json,\steam\osms-steamhook.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; El gancho de Steam lo carga steam.exe en las sesiones aisladas, que no es de {app} y sigue

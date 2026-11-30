@@ -91,6 +91,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo [2d/3] Building the self-contained installer recovery helper...
+dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release --output "%~dp0Recovery\bin\installer"
+if errorlevel 1 (
+    echo ERROR: Installer recovery helper build failed.
+    exit /b 1
+)
+if not exist "%~dp0Recovery\bin\installer\OpenStreamMS.Recovery.exe" (
+    echo ERROR: Installer recovery helper is missing.
+    exit /b 1
+)
+
 echo [3/3] Compilando instalador con Inno Setup...
 if not exist %ISCC% (
     echo ERROR: No se encontro Inno Setup en %ISCC%

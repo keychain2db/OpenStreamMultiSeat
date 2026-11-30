@@ -7,8 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $baseCommit = 'adc5c5a0bd80831ce495434bb16aee2cd4175fb8'
-$companionCommit = '417d647a53e92a95fc5625ae75ed5979eddcfda3'
-$companionTree = '82617df6f6e547b9221c867117cdb9e73f27d343'
+$companionCommit = '4574fbea0770cb05f24b4c1ef9d08cdd2ec3cc1a'
+$companionTree = '7882380cee88384451cf5d115578a4411686d653'
 $integrationContract = 'remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing'
 $destination = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'Apollo'
 if (Test-Path -LiteralPath $destination) { throw 'Apollo staging already exists. Move it aside after stopping any running instances.' }

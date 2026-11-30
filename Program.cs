@@ -549,7 +549,7 @@ static void Install(bool silent = false)
     RunSc($"create \"{ServiceName}\" binPath= \"{exePath} --run\" start= auto DisplayName= \"{ServiceDisplay}\"");
     RunSc($"description \"{ServiceName}\" \"{ServiceDesc}\"");
 
-    var apiPort = ServiceConfig.Load().ApiPort;
+    var apiPort = ServiceConfig.ReadApiPort();
     AddApiFirewallRule(apiPort);
     if (!silent) Console.WriteLine($"[Install] Firewall rule added for port {apiPort} (TCP).");
 

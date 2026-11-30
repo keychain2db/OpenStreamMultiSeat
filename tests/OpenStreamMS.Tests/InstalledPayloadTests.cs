@@ -83,6 +83,18 @@ public sealed class InstalledPayloadTests : IDisposable
     }
 
     [Fact]
+    public void UpgradeSnapshotCannotBeRestoredToAnotherApplicationDirectory()
+    {
+        WriteInventory(Executable, Assembly);
+        string manifest = Path.Combine(Root, "installer-files.json");
+        string snapshot = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, snapshot, manifest);
+        string other = Directory.CreateDirectory(Path.Combine(_work, "other")).FullName;
+        Assert.Throws<IOException>(() => InstalledPayload.Restore(snapshot, other, reconcileUpgrade: true));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(other));
+    }
+
+    [Fact]
     public void VerifiesExactApplicationBytesWhileIgnoringMutableConfiguration()
     {
         WriteInventory(Executable, Assembly);

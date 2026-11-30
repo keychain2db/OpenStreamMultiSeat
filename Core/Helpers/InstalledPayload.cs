@@ -7,6 +7,7 @@ internal static class InstalledPayload
 {
     private const string InventoryName = "installer-files.json";
     private const string IncomingInventoryName = "upgrade-incoming.json";
+    private const string UpgradeTargetName = "upgrade-target.txt";
     private const int MaxInventoryBytes = 1024 * 1024;
 
     internal static void Verify(string root) => ProcessInventory(root, processFile: null);
@@ -65,6 +66,10 @@ internal static class InstalledPayload
                 using var stream = OpenFile(incomingInventory);
                 CheckUpgradePaths(root, installed, ReadInventory(stream));
                 CopyVerifiedFile(stream, Path.Combine(temporary, IncomingInventoryName));
+                using var target = new FileStream(Path.Combine(temporary, UpgradeTargetName),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                target.Write(System.Text.Encoding.UTF8.GetBytes(root));
+                target.Flush(flushToDisk: true);
             }
             Verify(temporary);
             Directory.Move(temporary, destination);
@@ -91,6 +96,12 @@ internal static class InstalledPayload
         var introduced = new List<(string Relative, string Digest)>();
         if (reconcileUpgrade)
         {
+            using var targetRecord = OpenFile(Path.Combine(snapshot, UpgradeTargetName));
+            if (targetRecord.Length is < 1 or > 131072)
+                throw new IOException("Invalid snapshot application path.");
+            using var reader = new StreamReader(targetRecord);
+            if (!reader.ReadToEnd().Equals(destination, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The upgrade snapshot belongs to a different application directory.");
             using var stream = OpenFile(Path.Combine(snapshot, IncomingInventoryName));
             foreach (var (relative, digest) in ReadInventory(stream))
             {
@@ -209,6 +220,7 @@ internal static class InstalledPayload
             string digest = file.GetProperty("sha256").GetString() ?? "";
             if (relative.Equals(InventoryName, StringComparison.OrdinalIgnoreCase) ||
                 relative.Equals(IncomingInventoryName, StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals(UpgradeTargetName, StringComparison.OrdinalIgnoreCase) ||
                 relative.Equals("service.config.json", StringComparison.OrdinalIgnoreCase) ||
                 digest.Length != 64 || !digest.All(Uri.IsHexDigit))
                 throw new IOException("Invalid installer file inventory entry.");

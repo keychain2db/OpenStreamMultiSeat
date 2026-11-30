@@ -23,18 +23,33 @@ try
         case ["restore-upgrade", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target, reconcileUpgrade: true);
             break;
+        case ["save-installer-upgrade", var root, var inventory]:
+            string pendingSnapshot = GetInstallerSnapshotPath();
+            SecureFile.RequireInstallerApplicationTree(root);
+            InstalledPayload.Snapshot(root, pendingSnapshot, inventory);
+            break;
+        case ["recover-installer-upgrade", var target]:
+            string source = GetInstallerSnapshotPath();
+            SecureFile.RequireAdminControlledTree(new DirectoryInfo(source));
+            SecureFile.RequireInstallerApplicationTree(target);
+            InstalledPayload.Restore(source, target, reconcileUpgrade: true);
+            break;
         case ["restore", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target);
             break;
         default:
-            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | prepare-upgrade-root | snapshot <root> <destination> | restore <snapshot> <target> | snapshot-upgrade <root> <destination> <incoming-inventory> | restore-upgrade <snapshot> <target>");
+            Console.Error.WriteLine("Expected a recovery command with its required arguments.");
             return 2;
     }
     return 0;
 }
+
 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or
     InvalidOperationException or KeyNotFoundException or FormatException or ArgumentException)
 {
     Console.Error.WriteLine(ex.Message);
     return 1;
 }
+
+static string GetInstallerSnapshotPath() =>
+    Path.Combine(SecureFile.EnsureInstallerRecoveryDirectory(), "Pending");

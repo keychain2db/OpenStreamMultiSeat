@@ -131,7 +131,7 @@ namespace OpenStreamMS.Core.Helpers
             {
                 if (rule.AccessControlType != AccessControlType.Allow || Trusted(rule.IdentityReference) ||
                     (!includeInheritedGrantsToChildren && rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly))) continue;
-                if ((rule.FileSystemRights & unsafeRights) != 0)
+                if ((ExpandGenericFileRights(rule.FileSystemRights) & unsafeRights) != 0)
                     throw new IOException("The protected directory grants unsafe rights to an untrusted principal: " + parent.FullName);
             }
         }
@@ -151,6 +151,71 @@ namespace OpenStreamMS.Core.Helpers
         {
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException($"Refusing to access a reparse point: {path}");
+        }
+        internal static void RequireInstallerApplicationTree(string path)
+        {
+            var root = new DirectoryInfo(Path.GetFullPath(path));
+            if (root.Parent is null)
+                throw new IOException("The application cannot occupy a volume root.");
+            var ancestors = new Stack<DirectoryInfo>();
+            for (var parent = root.Parent; parent is not null; parent = parent.Parent)
+                ancestors.Push(parent);
+            while (ancestors.TryPop(out var parent))
+            {
+                RejectReparsePoint(parent.FullName);
+                RequireAdminControlledParent(parent,
+                    parent.Parent is null ? DirectoryReplacementRights & ~FileSystemRights.Delete : DirectoryModificationRights,
+                    allowWindowsServicingOwner: true);
+            }
+            RequireAdminControlledTree(root, allowWindowsServicing: true);
+        }
+
+        internal static void RequireAdminControlledTree(DirectoryInfo root, bool checkChildGrants = true,
+            bool allowWindowsServicing = false)
+        {
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var creatorOwner = new SecurityIdentifier(WellKnownSidType.CreatorOwnerSid, null);
+            var servicing = allowWindowsServicing
+                ? new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+                : null;
+            bool Trusted(IdentityReference? sid) => sid is not null &&
+                (sid.Equals(system) || sid.Equals(admins) || (servicing is not null && sid.Equals(servicing)));
+            const FileSystemRights allowed = FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
+            var pending = new Stack<FileSystemInfo>();
+            pending.Push(root);
+            while (pending.TryPop(out var item))
+            {
+                RejectReparsePoint(item.FullName);
+                var security = item is DirectoryInfo directory
+                    ? (FileSystemSecurity)directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner)
+                    : ((FileInfo)item).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+                RequireInspectableDacl(security);
+                if (!Trusted(security.GetOwner(typeof(SecurityIdentifier))) ||
+                    security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
+                        rule.AccessControlType == AccessControlType.Allow && !Trusted(rule.IdentityReference) &&
+                        (!rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) ||
+                            (checkChildGrants && !creatorOwner.Equals(rule.IdentityReference))) &&
+                        (ExpandGenericFileRights(rule.FileSystemRights) & ~allowed) != 0))
+                    throw new IOException($"Refusing a protected tree with untrusted ownership or write access: {item.FullName}");
+                if (item is DirectoryInfo children)
+                    foreach (var child in children.EnumerateFileSystemInfos()) pending.Push(child);
+            }
+        }
+
+        private static FileSystemRights ExpandGenericFileRights(FileSystemRights rights)
+        {
+            uint mask = unchecked((uint)rights);
+            var expanded = (FileSystemRights)(mask & 0x0FFFFFFF);
+            if ((mask & 0x80000000) != 0)
+                expanded |= FileSystemRights.Read | FileSystemRights.Synchronize;
+            if ((mask & 0x40000000) != 0)
+                expanded |= FileSystemRights.Write | FileSystemRights.ReadPermissions | FileSystemRights.Synchronize;
+            if ((mask & 0x20000000) != 0)
+                expanded |= FileSystemRights.ExecuteFile | FileSystemRights.ReadPermissions | FileSystemRights.Synchronize;
+            if ((mask & 0x10000000) != 0)
+                expanded |= FileSystemRights.FullControl;
+            return expanded;
         }
     }
 }

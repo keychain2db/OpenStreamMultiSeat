@@ -93,6 +93,7 @@ jobs:
         with:
           node-version: '24.22.3'
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: UCRT64
           update: true
@@ -147,12 +148,14 @@ jobs:
           ctest --test-dir apollo-build/tests/remoteidd --output-on-failure --no-tests=error
       - name: Create manifest-verified Apollo runtime payload
         shell: powershell
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: >-
           ./Core/Installer/Build-Apollo-Payload.ps1
           -SourceRoot apollo-source
           -BuildRoot apollo-build
           -OutputRoot "${{ runner.temp }}\apollo-package"
-          -RuntimePrefix C:\msys64\ucrt64
+          -RuntimePrefix "$env:MSYS2_LOCATION\ucrt64"
       - name: Verify Apollo package payload
         run: node tests/verify-apollo-package.cjs "${{ runner.temp }}\apollo-package"
       - uses: actions/upload-artifact@v4

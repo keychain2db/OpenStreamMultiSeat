@@ -36,6 +36,9 @@ test('Windows installer CI stages and packages only the verified Apollo artifact
   const installer = workflow.slice(workflow.indexOf('  windows-installer:'), workflow.indexOf('  portable:'));
   assert.match(workflow, /Build-Apollo-Payload\.ps1/);
   assert.match(workflow, /name: apollo-pinned-runtime/);
+  assert.match(companion, /id: msys2[\s\S]*?msys2-location/);
+  assert.match(companion, /-RuntimePrefix \"\$env:MSYS2_LOCATION\\ucrt64\"/);
+  assert.doesNotMatch(companion, /-RuntimePrefix C:\\\\msys64\\\\ucrt64/);
   assert.ok([...companion.matchAll(/- uses: actions\/checkout@v4/g)].length >= 2,
     'Apollo packaging needs separate checkouts for OpenStreamMS scripts and pinned Apollo source');
   assert.match(installer, /needs: apollo-companion/);

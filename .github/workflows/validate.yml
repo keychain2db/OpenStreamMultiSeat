@@ -45,6 +45,9 @@ jobs:
       - name: Parse driver scripts and test staging with inert files
         shell: powershell
         run: ./tests/qualification-staging.ps1
+      - name: Test controller download retry and verification
+        shell: powershell
+        run: ./tests/controller-downloader-retry.ps1
 
   portable-native-windows:
     name: Windows standalone native contracts

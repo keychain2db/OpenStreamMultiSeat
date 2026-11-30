@@ -7,8 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $baseCommit = 'adc5c5a0bd80831ce495434bb16aee2cd4175fb8'
-$companionCommit = '4574fbea0770cb05f24b4c1ef9d08cdd2ec3cc1a'
-$companionTree = '7882380cee88384451cf5d115578a4411686d653'
+$companionCommit = '28771717eecd9f84ebf113b642837d1db3618b49'
+$companionTree = '1dd6afbb4dc1cca57ae059ecdef9d7300edfbb5f'
 $integrationContract = 'remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing'
 $source = (Resolve-Path -LiteralPath $SourceRoot).Path
 $build = (Resolve-Path -LiteralPath $BuildRoot).Path
@@ -28,7 +28,7 @@ foreach ($required in @('CMAKE_BUILD_TYPE:STRING=Release','BUILD_TESTS:BOOL=ON',
 }
 $boostLocaleCmake = Join-Path $build '_deps\boost-src\libs\locale\CMakeLists.txt'
 if (-not (Test-Path -LiteralPath $boostLocaleCmake -PathType Leaf) -or
-    -not (Get-Content -LiteralPath $boostLocaleCmake -Raw).Contains('list(FILTER sources_inc EXCLUDE REGEX "locale\\.hpp$")')) {
+    -not (Get-Content -LiteralPath $boostLocaleCmake -Raw).Contains('list(FILTER sources_inc EXCLUDE REGEX "locale[.]hpp$")')) {
     throw 'Pinned Boost.Locale source-group patch was not applied.'
 }
 $exe = Join-Path $build 'sunshine.exe'

@@ -20,6 +20,7 @@ test('the installer builds and verifies its recovery helper before Inno Setup', 
 
 test('the installer does not restart the service after file replacement has begun', () => {
   const setup = read('Core/Installer/setup.iss');
+  assert.doesNotMatch(setup, /StopAppProcesses\(ExpandConstant\('\{app\}'\)\);/);
   assert.match(setup, /if CurStep = ssInstall then InstallFilesStarted := True;[\s\S]*?if CurStep = ssPostInstall then\s+begin\s+InstallFinished := True;/);
   const recover = setup.slice(setup.indexOf('procedure DeinitializeSetup'), setup.indexOf('function NeedRestart'));
   assert.match(recover, /if InstallFilesStarted then\s+begin\s+if not RecoverInstallerUpgrade then[\s\S]*?Exit;\s+end;/);

@@ -477,7 +477,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopAppProcesses(ExpandConstant('{app}'));
+    StopAppProcesses(ExpandConstant('{app}'), False);
   // Lo que generó el programa (sessions\, sessions.json, seats.json, service.config.json…)
   // no lo instaló el setup y Inno no lo borra solo.
   if (CurUninstallStep = usPostUninstall) and PurgeData then

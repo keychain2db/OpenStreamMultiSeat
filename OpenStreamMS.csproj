@@ -9,6 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>app.ico</ApplicationIcon>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Core/Installer/publish/**;Core/dist/**;Core/Installer/Recovery/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

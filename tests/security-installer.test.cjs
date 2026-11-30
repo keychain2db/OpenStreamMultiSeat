@@ -58,7 +58,7 @@ test('normal installer excludes experimental driver packages and never invokes l
 
 test('Windows native qualification compiles authenticated single/dual monitor paths without installing drivers', () => {
   const workflow = read('.github/workflows/validate.yml');
-  const native = workflow.slice(workflow.indexOf('  native-windows:'), workflow.indexOf('  portable:'));
+  const native = workflow.slice(workflow.indexOf('  native-windows:'), workflow.indexOf('  apollo-companion:'));
   assert.match(native, /dual: \['0', '1'\]/);
   assert.match(native, /RIDD_SKIP_GPU_TESTS: '1'/);
   assert.match(native, /call Native\\RemoteIdd\\build\.cmd/);

@@ -1,6 +1,6 @@
 name: Validate source
 
-# Source/test validation only. No installer, driver installation, signing or release.
+# Source/test and development installer validation only. No driver installation, signing or release.
 on:
   pull_request:
   workflow_dispatch:
@@ -139,11 +139,88 @@ jobs:
             -DBUILD_TESTS=ON \
             -DAPOLLO_REMOTEIDD=ON \
             -DNPM_OFFLINE=OFF \
-            -DCMAKE_BUILD_TYPE=Debug
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build apollo-build --parallel 4
           # Hosted runners have no default audio endpoint; retain device-independent audio tests.
           (cd apollo-build/tests && ./test_sunshine.exe '--gtest_filter=-Configurations/AudioTest.TestEncode*')
           ctest --test-dir apollo-build/tests/remoteidd --output-on-failure --no-tests=error
+      - name: Create manifest-verified Apollo runtime payload
+        shell: powershell
+        run: >-
+          ./Core/Installer/Build-Apollo-Payload.ps1
+          -SourceRoot apollo-source
+          -BuildRoot apollo-build
+          -OutputRoot "${{ runner.temp }}\apollo-package"
+          -RuntimePrefix C:\msys64\ucrt64
+      - name: Verify Apollo package payload
+        run: node tests/verify-apollo-package.cjs "${{ runner.temp }}\apollo-package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apollo-pinned-runtime
+          path: |
+            ${{ runner.temp }}\apollo-package\
+            ${{ runner.temp }}\apollo-package.sha256
+          if-no-files-found: error
+          retention-days: 14
+  windows-installer:
+    name: Build and verify self-contained Windows x64 installer
+    needs: apollo-companion
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - uses: actions/download-artifact@v4
+        with:
+          name: apollo-pinned-runtime
+          path: ${{ runner.temp }}\apollo-artifact
+      - name: Verify and stage exact pinned Apollo artifact
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'apollo-artifact\apollo-package'
+          $manifest = Join-Path $root 'apollo-payload.json'
+          $expected = (Get-Content (Join-Path $env:RUNNER_TEMP 'apollo-artifact\apollo-package.sha256') -Raw).Trim()
+          & ./Core/Installer/Stage-Apollo.ps1 -ArtifactRoot $root -ManifestPath $manifest -ExpectedManifestSha256 $expected
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned Inno Setup compiler
+        shell: powershell
+        run: |
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Pinned Inno Setup compiler is missing.' }
+          $signature = Get-AuthenticodeSignature $compiler
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') {
+            throw 'Inno Setup Authenticode signature verification failed.'
+          }
+      - name: Build self-contained OpenStreamMS installer
+        shell: cmd
+        env:
+          APP_VERSION: 2.0.${{ github.run_number }}
+        run: call Core\Installer\build-installer.bat
+      - name: Verify installer output
+        shell: powershell
+        run: |
+          $installer = "Core\dist\OpenStreamMS-Setup-2.0.${{ github.run_number }}.exe"
+          if (-not (Test-Path $installer -PathType Leaf)) { throw 'Self-contained x64 installer was not generated.' }
+          $item = Get-Item $installer
+          if ($item.Length -lt 50MB) { throw "Installer is unexpectedly small ($($item.Length) bytes)." }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "File: $installer; Bytes: $($item.Length); SHA256: $hash" | Tee-Object -FilePath "$env:RUNNER_TEMP\installer-evidence.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openstreamms-x64-development-installer
+          path: |
+            Core\dist\OpenStreamMS-Setup-2.0.${{ github.run_number }}.exe
+            ${{ runner.temp }}\installer-evidence.txt
+          if-no-files-found: error
+          retention-days: 14
+
   portable:
     name: Portable source tests
     runs-on: ubuntu-latest

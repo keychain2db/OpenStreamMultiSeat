@@ -113,6 +113,19 @@ jobs:
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-nlohmann_json
             mingw-w64-ucrt-x86_64-ninja
+      - name: Record Apollo toolchain provenance
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain"
+          pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/msys2-packages.txt"
+          { gcc --version; cmake --version; ninja --version; node --version; } > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/tool-versions.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apollo-toolchain-provenance
+          path: ${{ runner.temp }}\apollo-toolchain\
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/checkout@v4
         with:
           repository: keychain2db/Apollo

@@ -30,9 +30,20 @@ try
             break;
         case ["recover-installer-upgrade", var target]:
             string source = GetInstallerSnapshotPath();
+            if (!HasPendingSnapshot(source))
+                break;
             RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(source));
             RecoverySecurity.RequireInstallerApplicationTree(target);
             InstalledPayload.Restore(source, target, reconcileUpgrade: true);
+            break;
+        case ["discard-installer-upgrade", var target]:
+            string pending = GetInstallerSnapshotPath();
+            if (!HasPendingSnapshot(pending))
+                break;
+            RecoverySecurity.RequireAdminControlledTree(new DirectoryInfo(pending));
+            RecoverySecurity.RequireInstallerApplicationTree(target);
+            InstalledPayload.RequireUpgradeTarget(pending, target);
+            Directory.Delete(pending, recursive: true);
             break;
         case ["restore", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target);
@@ -53,3 +64,20 @@ catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or J
 
 static string GetInstallerSnapshotPath() =>
     Path.Combine(RecoverySecurity.EnsureInstallerRecoveryDirectory(), "Pending");
+
+static bool HasPendingSnapshot(string path)
+{
+    try
+    {
+        File.GetAttributes(path);
+        return true;
+    }
+    catch (FileNotFoundException)
+    {
+        return false;
+    }
+    catch (DirectoryNotFoundException)
+    {
+        return false;
+    }
+}

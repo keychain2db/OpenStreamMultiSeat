@@ -135,6 +135,18 @@ internal static class InstalledPayload
         Verify(destination);
     }
 
+    internal static void RequireUpgradeTarget(string snapshot, string destination)
+    {
+        snapshot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(snapshot));
+        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+        using var record = OpenFile(Path.Combine(snapshot, UpgradeTargetName));
+        if (record.Length is < 1 or > 131072)
+            throw new IOException("Invalid snapshot application path.");
+        using var reader = new StreamReader(record);
+        if (!reader.ReadToEnd().Equals(destination, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The upgrade snapshot belongs to a different application directory.");
+    }
+
     private static bool IsIntroducedFile(string target, string digest)
     {
         try

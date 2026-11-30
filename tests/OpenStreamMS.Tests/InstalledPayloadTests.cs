@@ -95,6 +95,18 @@ public sealed class InstalledPayloadTests : IDisposable
     }
 
     [Fact]
+    public void UpgradeSnapshotCanOnlyBeRetiredForItsRecordedApplicationDirectory()
+    {
+        WriteInventory(Executable, Assembly);
+        string snapshot = Path.Combine(_work, "snapshot");
+        InstalledPayload.Snapshot(Root, snapshot, Path.Combine(Root, "installer-files.json"));
+
+        InstalledPayload.RequireUpgradeTarget(snapshot, Root);
+        string other = Directory.CreateDirectory(Path.Combine(_work, "other")).FullName;
+        Assert.Throws<IOException>(() => InstalledPayload.RequireUpgradeTarget(snapshot, other));
+    }
+
+    [Fact]
     public void VerifiesExactApplicationBytesWhileIgnoringMutableConfiguration()
     {
         WriteInventory(Executable, Assembly);

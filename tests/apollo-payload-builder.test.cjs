@@ -10,11 +10,13 @@ test('Apollo payload builder binds runtime files to the feature-enabled exact Re
   const builder = read('Core/Installer/Build-Apollo-Payload.ps1');
   for (const invariant of [
     'adc5c5a0bd80831ce495434bb16aee2cd4175fb8',
-    '0df49fa85b2ba8179825a0a7be48b31f977e35b1',
-    '47bbc227e1d957cc1e144ce8e839ec42fa4210da',
+    '417d647a53e92a95fc5625ae75ed5979eddcfda3',
+    '82617df6f6e547b9221c867117cdb9e73f27d343',
     'CMAKE_BUILD_TYPE:STRING=Release',
     'BUILD_TESTS:BOOL=ON',
     'APOLLO_REMOTEIDD:BOOL=ON',
+    'boostLocaleCmake',
+    'Pinned Boost.Locale source-group patch was not applied.',
     'submodule status --recursive',
     'NamedFrameConsumer.cpp.obj',
     'RemoteIdd-LICENSE.txt',

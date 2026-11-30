@@ -8,8 +8,8 @@ namespace OpenStreamMS.Core.Helpers;
 internal static class ApolloPayload
 {
     internal const string UpstreamCommit = "adc5c5a0bd80831ce495434bb16aee2cd4175fb8";
-    internal const string CompanionCommit = "0df49fa85b2ba8179825a0a7be48b31f977e35b1";
-    internal const string CompanionTree = "47bbc227e1d957cc1e144ce8e839ec42fa4210da";
+    internal const string CompanionCommit = "417d647a53e92a95fc5625ae75ed5979eddcfda3";
+    internal const string CompanionTree = "82617df6f6e547b9221c867117cdb9e73f27d343";
     // Review metadata must explicitly identify the patched companion contract.
     internal const string IntegrationContract = "remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing";
     internal const string ManifestName = "apollo-payload.json";

@@ -78,7 +78,7 @@ public static class DiagnosticsEndpoints
         {
             Console.WriteLine(BackendText.Get("diagnostics.generating", days));
             string? admin = null;
-            try { admin = ServiceConfig.Load().AdminUsername; } catch { }
+            try { admin = ServiceConfig.ReadAdminUsername(); } catch { }
             using (var fs = new FileStream(output, FileMode.Create, FileAccess.Write))
                 DiagnosticsBundle.Write(fs, new DiagnosticsBundle.Sources(
                     RdpWrapper: new RdpWrapperManager(),

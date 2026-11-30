@@ -11,6 +11,7 @@ using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace OpenStreamMS.Core.Api;
 
@@ -1039,16 +1040,12 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                 CompositeInput: s.CompositeInput,
                 GamepadType: s.GamepadType,
                 AllowPower: s.AllowPower));
-            var json = JsonSerializer.Serialize(data, JsonOpts);
             // Fichero temporal + cambio de nombre: un corte a mitad de escritura no deja
             // sessions.json truncado (se perderían todas las sesiones). El lock evita que dos
             // guardados a la vez choquen entre sí.
             lock (_saveLock)
             {
-                var tmp = SessionsFile + ".tmp";
-                File.WriteAllText(tmp, json);
-                SecureFile.RestrictToAdmins(tmp);   // lleva contraseñas: protegido antes de ocupar su sitio
-                File.Move(tmp, SessionsFile, overwrite: true);
+                SecureFile.WriteAllText(SessionsFile, JsonSerializer.Serialize(data, JsonOpts));
             }
         }
         catch (Exception ex)
@@ -1059,32 +1056,19 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
     private readonly object _saveLock = new();
 
-    /// <summary>
-    /// Aparta un sessions.json ilegible antes de que el siguiente guardado lo pise: así las
-    /// sesiones (y sus contraseñas) se pueden recuperar a mano.
-    /// </summary>
-    private static void BackupUnreadableSessionsFile()
-    {
-        try
-        {
-            var backup = $"{SessionsFile}.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}";
-            File.Copy(SessionsFile, backup, overwrite: true);
-            SecureFile.RestrictToAdmins(backup);
-            Logger.Warning($"[SessionService] Copia del fichero ilegible guardada en '{backup}'.");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[SessionService] No se pudo apartar el fichero de sesiones ilegible: {ex.Message}");
-        }
-    }
-
     private void LoadSessions()
     {
         if (!File.Exists(SessionsFile)) return;
         try
         {
-            var data = JsonSerializer.Deserialize<SessionData[]>(File.ReadAllText(SessionsFile));
-            if (data is null) return;
+            var json = File.ReadAllText(SessionsFile);
+            var data = JsonSerializer.Deserialize<SessionData[]>(json)
+                       ?? throw new JsonException("Invalid sessions file.");
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.EnumerateArray().Any(item =>
+                    ProtectedSecretConverter.IsLegacy(item, nameof(SessionData.Password)) ||
+                    ProtectedSecretConverter.IsLegacy(item, nameof(SessionData.SunshineAuthPass))))
+                SecureFile.WriteAllText(SessionsFile, JsonSerializer.Serialize(data, JsonOpts));
             var migrated = false;
 
             foreach (var d in data)
@@ -1161,7 +1145,9 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         catch (Exception ex)
         {
             Logger.Warning($"[SessionService] No se pudieron cargar las sesiones: {ex.Message}");
-            BackupUnreadableSessionsFile();
+            // No sobrescribir ni copiar en claro un fichero ilegible (p. ej. DPAPI de otra cuenta).
+            // Conservar el original y abortar el servicio hasta que un administrador lo recupere.
+            throw;
         }
     }
 
@@ -2135,7 +2121,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         string   Name,
         string   Username,
         string   Domain,
-        string   Password,
+        [property: JsonConverter(typeof(ProtectedSecretConverter))] string Password,
         string   SunshineExePath,
         bool     RdpBackground,
         bool     VddEnabled,
@@ -2152,7 +2138,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         string?  OutputName         = null,
         string?  OriginWebUiAllowed = null,
         string?  SunshineAuthUser   = null,
-        string?  SunshineAuthPass   = null,
+        [property: JsonConverter(typeof(ProtectedSecretConverter))] string? SunshineAuthPass = null,
         bool     RotateSunshineCredentials = false,
         /// <summary>Puerto base Moonlight (autoritativo). Si falta, se deriva de SunshineWebPort-1.</summary>
         int      SunshineStreamPort = 0,

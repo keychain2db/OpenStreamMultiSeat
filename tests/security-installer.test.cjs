@@ -6,6 +6,13 @@ const path = require('node:path');
 const root = path.join(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
 
+test('normal installer verifies package provenance and web assets before compiling the installer', () => {
+  const script = read('Core/Installer/build-installer.bat');
+  const verify = script.indexOf('tests\\verify-package.cjs');
+  const compile = script.indexOf('%ISCC% %ISCC_ARGS%');
+  assert.ok(verify >= 0 && compile > verify);
+  assert.match(script, /verify-package\.cjs" "%PUBLISH_DIR%"/);
+});
 test('ordinary installer Run section does not install or remove experimental drivers', () => {
   const script = read('Core/Installer/setup.iss');
   const run = script.split(/^\[Run\]\r?$/m)[1].split(/^\[UninstallRun\]\r?$/m)[0];

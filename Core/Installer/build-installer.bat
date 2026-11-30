@@ -75,6 +75,12 @@ if exist "%PUBLISH_DIR%\osmspad-pkg" (
     exit /b 1
 )
 
+echo [2e/3] Verifying the package, Apollo provenance and web asset inventories...
+node "%~dp0..\..\tests\verify-package.cjs" "%PUBLISH_DIR%"
+if errorlevel 1 (
+    echo ERROR: Installer package verification failed.
+    exit /b 1
+)
 echo [2f/3] Recording the installer payload inventory...
 node "%~dp0..\..\tests\installer-file-inventory.cjs" "%PUBLISH_DIR%"
 if errorlevel 1 (

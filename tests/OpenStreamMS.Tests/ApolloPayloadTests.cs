@@ -37,7 +37,11 @@ public sealed class ApolloPayloadTests : IDisposable
         Assert.Throws<InvalidDataException>(() => ApolloPayload.ValidateTemplate(root));
         File.WriteAllText(Path.Combine(root, ApolloPayload.ManifestName), JsonSerializer.Serialize(new { upstreamCommit = ApolloPayload.UpstreamCommit, integrationContract = "old", files }));
         Assert.Throws<InvalidDataException>(() => ApolloPayload.ValidateTemplate(root));
-        File.WriteAllText(Path.Combine(root, ApolloPayload.ManifestName), JsonSerializer.Serialize(new { upstreamCommit = ApolloPayload.UpstreamCommit, integrationContract = ApolloPayload.IntegrationContract, files }));
+        File.WriteAllText(Path.Combine(root, ApolloPayload.ManifestName), JsonSerializer.Serialize(new { upstreamCommit = ApolloPayload.UpstreamCommit, companionCommit = "wrong", companionTree = ApolloPayload.CompanionTree, integrationContract = ApolloPayload.IntegrationContract, files }));
+        Assert.Throws<InvalidDataException>(() => ApolloPayload.ValidateTemplate(root));
+        File.WriteAllText(Path.Combine(root, ApolloPayload.ManifestName), JsonSerializer.Serialize(new { upstreamCommit = ApolloPayload.UpstreamCommit, companionCommit = ApolloPayload.CompanionCommit, companionTree = "wrong", integrationContract = ApolloPayload.IntegrationContract, files }));
+        Assert.Throws<InvalidDataException>(() => ApolloPayload.ValidateTemplate(root));
+        File.WriteAllText(Path.Combine(root, ApolloPayload.ManifestName), JsonSerializer.Serialize(new { upstreamCommit = ApolloPayload.UpstreamCommit, companionCommit = ApolloPayload.CompanionCommit, companionTree = ApolloPayload.CompanionTree, integrationContract = ApolloPayload.IntegrationContract, files }));
         Assert.Equal(4, ApolloPayload.ValidateTemplate(root).Count);
         File.WriteAllText(Path.Combine(root, "unexpected.dll"), "not in manifest");
         Assert.Throws<InvalidDataException>(() => ApolloPayload.ValidateTemplate(root));

@@ -17,7 +17,7 @@ test('Apollo build base agrees across staging, runtime, package and notices',()=
   const declarations=[
     ['staging', read('Core/Installer/Stage-Apollo.ps1').match(/\$baseCommit = '([0-9a-f]{40})'/)],
     ['package verifier', read('tests/verify-apollo-package.cjs').match(/assert\.equal\(manifest\.upstreamCommit, '([0-9a-f]{40})'\)/)],
-    ['notice version', read('THIRD_PARTY_NOTICES.md').match(/\| upstream `([0-9a-f]{40})` plus separate integration patches/)],
+    ['notice version', read('THIRD_PARTY_NOTICES.md').match(/based on upstream `([0-9a-f]{40})`/)],
     ['notice source URL', read('THIRD_PARTY_NOTICES.md').match(/https:\/\/github\.com\/ClassicOldSong\/Apollo\/tree\/([0-9a-f]{40})/)],
   ];
   for (const [label, match] of declarations) assert.equal(match?.[1], expected, label);
@@ -73,6 +73,21 @@ test('manager stop precedes removal and reset does not discard ownership',()=>{
   assert.ok(reset.indexOf('StopTrackedSunshine(session)') < reset.indexOf('session.SunshineAuthUser ='));
 });
 
+test('Apollo companion commit and tree agree across runtime, staging and notices',()=>{
+  const runtime=read('Core/Helpers/ApolloPayload.cs');
+  const stage=read('Core/Installer/Stage-Apollo.ps1');
+  const verifier=read('tests/verify-apollo-package.cjs');
+  const notices=read('THIRD_PARTY_NOTICES.md');
+  const commit=runtime.match(/const string CompanionCommit = "([0-9a-f]{40})";/)?.[1];
+  const tree=runtime.match(/const string CompanionTree = "([0-9a-f]{40})";/)?.[1];
+  assert.ok(commit, 'Missing exact Apollo companion commit');
+  assert.ok(tree, 'Missing exact Apollo companion tree');
+  assert.ok(stage.includes("$companionCommit = '" + commit + "'"));
+  assert.ok(stage.includes("$companionTree = '" + tree + "'"));
+  assert.ok(verifier.includes("manifest.companionCommit, '" + commit + "'"));
+  assert.ok(verifier.includes("manifest.companionTree, '" + tree + "'"));
+  assert.ok(notices.includes('clean companion `' + commit + '` (tree `' + tree + '`)'));
+});
 test('staging and runtime require the same reviewed companion contract',()=>{
   for (const file of ['Core/Helpers/ApolloPayload.cs','Core/Installer/Stage-Apollo.ps1','tests/verify-apollo-package.cjs']) {
     assert.match(read(file),/remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing/);

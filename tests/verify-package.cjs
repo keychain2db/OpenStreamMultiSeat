@@ -7,7 +7,12 @@ const { verifyApolloPackage } = require('./verify-apollo-package.cjs');
 const root = path.resolve(__dirname, '..');
 const source = path.join(root, 'Core/wwwroot');
 const publish = path.resolve(process.argv[2] || path.join(root,'Core/Installer/publish'));
-const build = path.join(root,'bin/Release/net10.0-windows/wwwroot');
+const buildCandidates = [
+  path.join(root,'bin/Release/net10.0-windows/win-x64/wwwroot'),
+  path.join(root,'bin/Release/net10.0-windows/wwwroot'),
+];
+const build = buildCandidates.find(candidate => fs.existsSync(candidate));
+assert.ok(build, 'Could not find the Release web assets in either runtime-specific or framework-only output');
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const result = { dictionaries: [], installer: {}, package: [] };
 assert.equal(hash(path.join(root,'THIRD_PARTY_NOTICES.md')),hash(path.join(publish,'THIRD_PARTY_NOTICES.md')));

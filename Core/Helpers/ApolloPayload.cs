@@ -8,6 +8,8 @@ namespace OpenStreamMS.Core.Helpers;
 internal static class ApolloPayload
 {
     internal const string UpstreamCommit = "adc5c5a0bd80831ce495434bb16aee2cd4175fb8";
+    internal const string CompanionCommit = "ce4e9734cc2835269d55c0822d7ab1ca3b684fd1";
+    internal const string CompanionTree = "d72de69925fda22356436b018f2e42fd09089a07";
     // Review metadata must explicitly identify the patched companion contract.
     internal const string IntegrationContract = "remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing";
     internal const string ManifestName = "apollo-payload.json";
@@ -43,6 +45,12 @@ internal static class ApolloPayload
         using var json = JsonDocument.Parse(File.ReadAllText(manifest));
         if (json.RootElement.GetProperty("upstreamCommit").GetString() != UpstreamCommit)
             throw new InvalidDataException("Apollo payload is not from the pinned upstream baseline.");
+        if (!json.RootElement.TryGetProperty("companionCommit", out var companionCommit) ||
+            companionCommit.ValueKind != JsonValueKind.String || companionCommit.GetString() != CompanionCommit)
+            throw new InvalidDataException("Apollo payload is not from the pinned companion commit.");
+        if (!json.RootElement.TryGetProperty("companionTree", out var companionTree) ||
+            companionTree.ValueKind != JsonValueKind.String || companionTree.GetString() != CompanionTree)
+            throw new InvalidDataException("Apollo payload is not from the pinned companion tree.");
         if (!json.RootElement.TryGetProperty("integrationContract", out var contract) ||
             contract.ValueKind != JsonValueKind.String || contract.GetString() != IntegrationContract)
             throw new InvalidDataException("Apollo payload does not declare the required companion integration contract.");

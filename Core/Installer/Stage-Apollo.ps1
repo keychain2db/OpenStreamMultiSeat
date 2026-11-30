@@ -7,6 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $baseCommit = 'adc5c5a0bd80831ce495434bb16aee2cd4175fb8'
+$companionCommit = 'ce4e9734cc2835269d55c0822d7ab1ca3b684fd1'
+$companionTree = 'd72de69925fda22356436b018f2e42fd09089a07'
 $integrationContract = 'remoteidd-v3-primary-admission-v2-display-binding-v3-freshness-v1-restricted-pairing'
 $destination = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'Apollo'
 if (Test-Path -LiteralPath $destination) { throw 'Apollo staging already exists. Move it aside after stopping any running instances.' }
@@ -48,6 +50,8 @@ try {
     $manifestText.Dispose()
 }
 if ($data.upstreamCommit -cne $baseCommit) { throw 'Unexpected Apollo upstream source commit.' }
+if ($data.companionCommit -cne $companionCommit) { throw 'Unexpected Apollo companion commit.' }
+if ($data.companionTree -cne $companionTree) { throw 'Unexpected Apollo companion tree.' }
 if ($data.integrationContract -cne $integrationContract) { throw 'Missing or unexpected Apollo companion integration contract.' }
 
 $temp = "$destination.stage-$([guid]::NewGuid().ToString('N'))"

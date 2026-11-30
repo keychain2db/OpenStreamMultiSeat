@@ -13,6 +13,32 @@ public sealed class InstalledPayloadTests : IDisposable
     private const string Assembly = "OpenStreamMS.dll";
 
     [Fact]
+    public void UpgradeAcceptsNewFilesAndRefusesCollisionsWithUntrackedFiles()
+    {
+        WriteInventory(Executable, Assembly);
+        string incoming = Path.Combine(_work, "incoming.json");
+        WriteManifest(incoming, [Executable, Assembly, "assets/new.dll"]);
+        InstalledPayload.CheckUpgrade(Root, incoming);
+
+        string assets = Directory.CreateDirectory(Path.Combine(Root, "assets")).FullName;
+        string untracked = Path.Combine(assets, "new.dll");
+        File.WriteAllText(untracked, "leave intact");
+        Assert.Contains("untracked file", Assert.Throws<IOException>(() =>
+            InstalledPayload.CheckUpgrade(Root, incoming)).Message);
+        Assert.Equal("leave intact", File.ReadAllText(untracked));
+    }
+
+    [Fact]
+    public void UpgradeRefusesAFileInPlaceOfAnIncomingDirectory()
+    {
+        WriteInventory(Executable, Assembly);
+        string incoming = Path.Combine(_work, "incoming.json");
+        WriteManifest(incoming, [Executable, Assembly, "assets/new.dll"]);
+        File.WriteAllText(Path.Combine(Root, "assets"), "leave intact");
+        Assert.Throws<IOException>(() => InstalledPayload.CheckUpgrade(Root, incoming));
+    }
+
+    [Fact]
     public void VerifiesExactApplicationBytesWhileIgnoringMutableConfiguration()
     {
         WriteInventory(Executable, Assembly);
@@ -90,8 +116,13 @@ public sealed class InstalledPayloadTests : IDisposable
         var bytes = new byte[] { 1, 2, 3 };
         foreach (var name in new[] { Executable, Assembly })
             File.WriteAllBytes(Path.Combine(Root, name), bytes);
-        string digest = Convert.ToHexString(SHA256.HashData(bytes));
-        File.WriteAllText(Path.Combine(Root, "installer-files.json"), JsonSerializer.Serialize(new
+        WriteManifest(Path.Combine(Root, "installer-files.json"), paths);
+    }
+
+    private static void WriteManifest(string path, string[] paths)
+    {
+        string digest = Convert.ToHexString(SHA256.HashData(new byte[] { 1, 2, 3 }));
+        File.WriteAllText(path, JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
             files = paths.Select(path => new { path, sha256 = digest }),

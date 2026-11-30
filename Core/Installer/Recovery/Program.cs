@@ -11,11 +11,14 @@ try
         case ["snapshot", var root, var destination]:
             InstalledPayload.Snapshot(root, destination);
             break;
+        case ["check-upgrade", var root, var inventory]:
+            InstalledPayload.CheckUpgrade(root, inventory);
+            break;
         case ["restore", var snapshot, var target]:
             InstalledPayload.Restore(snapshot, target);
             break;
         default:
-            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | snapshot <root> <destination> | restore <snapshot> <target>");
+            Console.Error.WriteLine("Usage: OpenStreamMS.Recovery verify <root> | check-upgrade <root> <incoming-inventory> | snapshot <root> <destination> | restore <snapshot> <target>");
             return 2;
     }
     return 0;

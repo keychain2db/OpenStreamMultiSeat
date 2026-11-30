@@ -10,6 +10,30 @@ internal static class InstalledPayload
 
     internal static void Verify(string root) => ProcessInventory(root, processFile: null);
 
+    internal static void CheckUpgrade(string root, string incomingInventory)
+    {
+        var installed = ProcessInventory(root, processFile: null);
+        using var stream = OpenFile(incomingInventory);
+        foreach (var (relative, _) in ReadInventory(stream))
+        {
+            if (installed.ContainsKey(relative)) continue;
+            string target = CheckRestorePath(root, relative);
+            try
+            {
+                File.GetAttributes(target);
+            }
+            catch (FileNotFoundException)
+            {
+                continue;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                continue;
+            }
+            throw new IOException("The upgrade would overwrite an untracked file: " + relative);
+        }
+    }
+
     internal static void Snapshot(string root, string destination)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
@@ -91,37 +115,17 @@ internal static class InstalledPayload
         return entry;
     }
 
-    private static void ProcessInventory(string root, Action<FileStream, string>? processFile)
+    private static Dictionary<string, string> ProcessInventory(string root, Action<FileStream, string>? processFile)
     {
         root = Path.GetFullPath(root);
         RequireDirectoryChain(root);
 
         using var stream = OpenFile(Path.Combine(root, InventoryName));
-        if (stream.Length is < 1 or > MaxInventoryBytes)
-            throw new IOException("Invalid installer file inventory length.");
-        using var document = JsonDocument.Parse(stream, new JsonDocumentOptions { MaxDepth = 8 });
-        var inventory = document.RootElement;
-        if (!inventory.TryGetProperty("schemaVersion", out var version) || version.GetInt32() != 1 ||
-            !inventory.TryGetProperty("files", out var files) || files.GetArrayLength() is < 2 or > 4096)
-            throw new IOException("Unsupported installer file inventory.");
-
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in files.EnumerateArray())
+        var files = ReadInventory(stream);
+        foreach (var (relative, digest) in files)
         {
-            string relative = file.GetProperty("path").GetString() ?? "";
-            string digest = file.GetProperty("sha256").GetString() ?? "";
-            if (!seen.Add(relative) ||
-                relative.Equals(InventoryName, StringComparison.OrdinalIgnoreCase) ||
-                relative.Equals("service.config.json", StringComparison.OrdinalIgnoreCase) ||
-                digest.Length != 64 || !digest.All(Uri.IsHexDigit))
-                throw new IOException("Invalid installer file inventory entry.");
-
-            string[] segments = relative.Split('/');
-            if (segments.Any(segment => segment.Length == 0 || segment.EndsWith('.') || segment.EndsWith(' ') ||
-                segment.Contains('\\') || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
-                throw new IOException("Invalid installer file path.");
-
             string entry = root;
+            string[] segments = relative.Split(Path.DirectorySeparatorChar);
             for (int i = 0; i < segments.Length; i++)
             {
                 entry = Path.Combine(entry, segments[i]);
@@ -131,11 +135,43 @@ internal static class InstalledPayload
             using var input = OpenFile(entry);
             if (!Convert.ToHexString(SHA256.HashData(input)).Equals(digest, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Installed file differs from its inventory: " + relative);
-            processFile?.Invoke(input, Path.Combine(segments));
+            processFile?.Invoke(input, relative);
         }
-        if (!seen.Contains("OpenStreamMS.exe") || !seen.Contains("OpenStreamMS.dll"))
-            throw new IOException("The installer file inventory omits the application.");
         processFile?.Invoke(stream, InventoryName);
+        return files;
+    }
+
+    private static Dictionary<string, string> ReadInventory(FileStream stream)
+    {
+        if (stream.Length is < 1 or > MaxInventoryBytes)
+            throw new IOException("Invalid installer file inventory length.");
+        using var document = JsonDocument.Parse(stream, new JsonDocumentOptions { MaxDepth = 8 });
+        var inventory = document.RootElement;
+        if (!inventory.TryGetProperty("schemaVersion", out var version) || version.GetInt32() != 1 ||
+            !inventory.TryGetProperty("files", out var files) || files.GetArrayLength() is < 2 or > 4096)
+            throw new IOException("Unsupported installer file inventory.");
+
+        var entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in files.EnumerateArray())
+        {
+            string relative = file.GetProperty("path").GetString() ?? "";
+            string digest = file.GetProperty("sha256").GetString() ?? "";
+            if (relative.Equals(InventoryName, StringComparison.OrdinalIgnoreCase) ||
+                relative.Equals("service.config.json", StringComparison.OrdinalIgnoreCase) ||
+                digest.Length != 64 || !digest.All(Uri.IsHexDigit))
+                throw new IOException("Invalid installer file inventory entry.");
+
+            string[] segments = relative.Split('/');
+            if (segments.Any(segment => segment.Length == 0 || segment.EndsWith('.') || segment.EndsWith(' ') ||
+                segment.Contains('\\') || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+                throw new IOException("Invalid installer file path.");
+
+            if (!entries.TryAdd(Path.Combine(segments), digest))
+                throw new IOException("Duplicate installer file inventory entry.");
+        }
+        if (!entries.ContainsKey("OpenStreamMS.exe") || !entries.ContainsKey("OpenStreamMS.dll"))
+            throw new IOException("The installer file inventory omits the application.");
+        return entries;
     }
 
     private static void CopyVerifiedFile(FileStream source, string destination)

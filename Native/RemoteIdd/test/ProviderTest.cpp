@@ -46,6 +46,7 @@ public:
 
     const wchar_t* address;
     bool idd;
+    bool socketLocal = false;
     int accepted = 0, closed = 0, monitorData = 0, enableCalls = 0, qiForwarded = 0;
     int driverLoads = 0, clientDataCalls = 0;
     BOOL enabled = FALSE;
@@ -72,6 +73,10 @@ public:
         ++clientDataCalls;
         d->HRes = 2560; d->VRes = 1440;
         wcscpy_s(d->ClientAddress, address);
+        d->ClientSockAddress.sin_family = 2;
+        const unsigned char local[] = {127, 0, 0, 1};
+        const unsigned char remote[] = {192, 168, 1, 127};
+        memcpy(&d->ClientSockAddress.u.ipv4.in_addr, socketLocal ? local : remote, sizeof(local));
         wcscpy_s(d->Password, L"no-debe-salir");   // el proveedor no debe copiarla
         return S_OK;
     }
@@ -185,6 +190,9 @@ int main()
     FakeConnection lanConnection(L"192.168.1.50");                 // RDP normal desde la red
     FakeConnection noIddConnection(L"192.168.1.51", false);        // rdpcorets sin interfaces de IDD
     FakeConnection loopbackConnection(L"127.0.0.1");               // puesto con origen 127.0.0.1
+    rdpConnection.socketLocal = true;
+    loopbackConnection.socketLocal = true;
+    FakeConnection spoofedConnection(L"127.0.0.1");
     FakeTermService termsrv;
     RecordingSink sink;
 
@@ -312,6 +320,20 @@ int main()
             c->Release();
         }
 
+        // Client-declared loopback text must not override a remote socket address.
+        inner.listener.callback->OnConnected(&spoofedConnection, nullptr, nullptr);
+        if (IWRdsProtocolConnection* c = termsrv.received)
+        {
+            IWRdsWddmIddProps* props = nullptr;
+            c->QueryInterface(__uuidof(IWRdsWddmIddProps), reinterpret_cast<void**>(&props));
+            wchar_t hwid[128] = {};
+            if (props) { props->GetHardwareId(hwid, ARRAYSIZE(hwid)); props->Release(); }
+            Check(wcscmp(hwid, L"RdpIdd_IndirectDisplay") == 0, "remote socket with spoofed loopback text retains RdpIdd");
+            termsrv.received = nullptr;
+            c->Release();
+        }
+        else Check(false, "spoofed connection forwarded to Terminal Services");
+
         // Si rdpcorets no tiene interfaces de IDD, el envoltorio tampoco las ofrece.
         inner.listener.callback->OnConnected(&noIddConnection, nullptr, nullptr);
         if (IWRdsProtocolConnection* c = termsrv.received)
@@ -332,7 +354,7 @@ int main()
     }
 
     Check(inner.refs == 1 && inner.listener.refs == 1 && rdpConnection.refs == 1 && termsrv.refs == 1 &&
-          lanConnection.refs == 1 && noIddConnection.refs == 1 && loopbackConnection.refs == 1,
+          lanConnection.refs == 1 && noIddConnection.refs == 1 && loopbackConnection.refs == 1 && spoofedConnection.refs == 1,
           "sin referencias colgando al soltarlo todo");
 
     // El sink real con un handle inválido falla limpio (sin driver no hay a quién avisar).

@@ -53,13 +53,14 @@ public static class AuthService
     private static bool VerifyPbkdf2(string stored, string password)
     {
         var parts = stored.Split('$');
-        if (parts.Length != 4 || !int.TryParse(parts[1], out var iterations) || iterations <= 0)
+        if (parts.Length != 4 || !int.TryParse(parts[1], out var iterations) || iterations is <= 0 or > 2_000_000)
             return false;
         try
         {
             var salt     = Convert.FromBase64String(parts[2]);
             var expected = Convert.FromBase64String(parts[3]);
-            var actual   = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expected.Length);
+            if (salt.Length != 16 || expected.Length != 32) return false;
+            var actual   = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, 32);
             return CryptographicOperations.FixedTimeEquals(actual, expected);
         }
         catch (FormatException) { return false; }
@@ -160,8 +161,12 @@ public static class AuthService
     private static readonly TimeSpan BasicCacheTime = TimeSpan.FromMinutes(5);
     private static readonly ConcurrentDictionary<string, DateTime> _basicCache = new();
 
+    private static string BasicCacheKey(ServiceConfig config, string authorization) =>
+        TokenKey(authorization + "\n" + config.AdminUsername + "\n" + CredentialStamp(config));
+
     public static bool IsAuthenticated(HttpContext ctx, ServiceConfig config)
     {
+        if (string.IsNullOrEmpty(config.AdminUsername)) return false;
         var request = ctx.Request;
 
         // Cookie
@@ -174,9 +179,9 @@ public static class AuthService
         if (auth.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
         {
             // PBKDF2 cuesta ~0,1 s a propósito: una credencial ya comprobada se recuerda unos
-            // minutos para no pagarlo en cada petición. La clave incluye el hash guardado, así
-            // que cambiar la contraseña invalida la caché.
-            var cacheKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(auth + "\n" + config.AdminPasswordHash)));
+            // minutos para no pagarlo en cada petición. La clave incluye la identidad y
+            // las credenciales actuales; un cambio invalida las entradas anteriores.
+            var cacheKey = BasicCacheKey(config, auth);
             if (_basicCache.TryGetValue(cacheKey, out var until) && until > DateTime.UtcNow) return true;
 
             var ip = ctx.Connection.RemoteIpAddress;
@@ -192,7 +197,7 @@ public static class AuthService
                     if (ok)
                     {
                         if (_basicCache.Count > 100) _basicCache.Clear();
-                        _basicCache[Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(auth + "\n" + config.AdminPasswordHash)))]
+                        _basicCache[BasicCacheKey(config, auth)]
                             = DateTime.UtcNow + BasicCacheTime;
                     }
                     return ok;

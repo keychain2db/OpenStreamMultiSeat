@@ -1,6 +1,7 @@
 // RdsProvider.cpp — ver RdsProvider.h.
 
 #include "RdsProvider.h"
+#include "LoopbackAddress.h"
 #include <initguid.h>   // DEVPKEY_Device_InstanceId definido aquí
 #include <devpkey.h>
 #include <cfgmgr32.h>
@@ -50,22 +51,14 @@ void Log(const wchar_t* fmt, ...)
 // por la red sigue entera con Microsoft.
 static bool IsSeatClient(const WRDS_CLIENT_DATA& d)
 {
-    // Dirección en texto, tal como la declara el cliente.
-    if (wcsncmp(d.ClientAddress, L"127.", 4) == 0 || wcsncmp(d.ClientAddress, L"::1", 4) == 0)
-        return true;
+    // ClientAddress is client-declared text; never use it to select a privileged
+    // provider. Interpret the structured socket address in network byte order.
+    // This is still a routing heuristic, not an authenticated seat identity.
     const auto& sa = d.ClientSockAddress;
     if (sa.sin_family == 2 /* AF_INET */)
-    {
-        ULONG a = sa.u.ipv4.in_addr;
-        return (a & 0xFF) == 127 || (a >> 24) == 127;   // 127.x.x.x en orden de red o de host
-    }
+        return IsLoopbackAddress(reinterpret_cast<const unsigned char*>(&sa.u.ipv4.in_addr), 4);
     if (sa.sin_family == 23 /* AF_INET6 */)
-    {
-        for (int i = 0; i < 7; ++i)
-            if (sa.u.ipv6.sin6_addr[i]) return false;
-        USHORT last = sa.u.ipv6.sin6_addr[7];
-        return last == 0x0100 || last == 0x0001;        // ::1 en orden de red o de host
-    }
+        return IsLoopbackAddress(reinterpret_cast<const unsigned char*>(sa.u.ipv6.sin6_addr), 16);
     return false;
 }
 

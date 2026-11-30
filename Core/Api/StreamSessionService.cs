@@ -1345,14 +1345,9 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
             RdpSessionCreator.ApplyDisplayFrequency(rdpId, session.RdpFrameRate);
 
-            // Anti-fallback a encode por software. Sunshine fija su encoder UNA vez al
-            // arrancar (sondeo). Si la sesion esta en el lock screen en ese instante,
-            // el sondeo de amdvce falla ("Failed to Open Input Desktop [0x5]") y cae a
-            // libx264 (CPU) de por vida → 4K = diente de sierra 60→8. Desactivamos el
-            // auto-bloqueo y esperamos a que la sesion este desbloqueada ANTES de
-            // lanzar Sunshine para que encuentre la GPU (h264_amf).
+            // Esperar al escritorio antes de sondear el encoder, sin cambiar las
+            // políticas de bloqueo del equipo ni de otros usuarios.
             session.StartPhase = "unlock";
-            RdpSessionCreator.PreventSessionLock();
             RdpSessionCreator.WaitForSessionUnlocked(rdpId);
 
             session.StartPhase = "sunshine";

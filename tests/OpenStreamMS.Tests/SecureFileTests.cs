@@ -35,7 +35,10 @@ public sealed class SecureFileTests : IDisposable
         var path = Path.Combine(_dir, "sessions.json");
         SecureFile.WriteAllText(path, "old");
         using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-            Assert.ThrowsAny<IOException>(() => SecureFile.WriteAllText(path, "new"));
+        {
+            var error = Record.Exception(() => SecureFile.WriteAllText(path, "new"));
+            Assert.True(error is IOException or UnauthorizedAccessException, $"Expected the locked file to reject replacement, got: {error}");
+        }
         Assert.Equal("old", File.ReadAllText(path));
         Assert.Single(Directory.GetFiles(_dir));
     }

@@ -35,6 +35,7 @@ namespace OpenStreamMS.Core.Helpers
         const int AF_INET6 = 23;
         const int TCP_TABLE_OWNER_PID_CONNECTIONS = 4;
         const uint ERROR_INSUFFICIENT_BUFFER = 122;
+        const int MaximumTcpTableBytes = 16 * 1024 * 1024;
 
         /// <summary>Sesión de un proceso, o null si ya no existe.</summary>
         public static uint? SessionOf(int pid) =>
@@ -64,38 +65,53 @@ namespace OpenStreamMS.Core.Helpers
         /// PID del proceso local que abrió la conexión TCP <paramref name="remote"/> → <paramref name="local"/>
         /// (vistas desde el servidor). 0 si no es de loopback o no aparece en la tabla.
         /// </summary>
-        public static int TcpClientPid(IPAddress? remote, int remotePort, int localPort)
+        public static int TcpClientPid(IPAddress? remote, int remotePort, IPAddress? local, int localPort)
         {
-            if (remote is null || !IPAddress.IsLoopback(remote)) return 0;
+            if (remote is null || local is null || remotePort is < 1 or > 65535 || localPort is < 1 or > 65535)
+                return 0;
             if (remote.IsIPv4MappedToIPv6) remote = remote.MapToIPv4();
-            return remote.AddressFamily == AddressFamily.InterNetwork
-                ? FindOwner(AF_INET, rowSize: 24, portsAt: (8, 16), pidAt: 20, remotePort, localPort)
-                : FindOwner(AF_INET6, rowSize: 56, portsAt: (20, 44), pidAt: 52, remotePort, localPort);
+            if (local.IsIPv4MappedToIPv6) local = local.MapToIPv4();
+            if (!IPAddress.IsLoopback(remote) || !IPAddress.IsLoopback(local) || remote.AddressFamily != local.AddressFamily)
+                return 0;
+
+            // The client row reverses both endpoints as seen by the HTTP server.
+            bool ipv4 = remote.AddressFamily == AddressFamily.InterNetwork;
+            var clientAddress = remote.GetAddressBytes();
+            var serverAddress = local.GetAddressBytes();
+            var observed = new byte[clientAddress.Length];
+            return ipv4
+                ? FindOwner(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 24, 20, row =>
+                    Port(row + 8) == remotePort && Port(row + 16) == localPort &&
+                    AddressMatches(row + 4, clientAddress, observed) && AddressMatches(row + 12, serverAddress, observed))
+                : FindOwner(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS, 56, 52, row =>
+                    Port(row + 20) == remotePort && Port(row + 44) == localPort &&
+                    AddressMatches(row, clientAddress, observed) && AddressMatches(row + 24, serverAddress, observed));
         }
 
         /// <summary>
-        /// Busca en la tabla TCP la fila del cliente: su puerto local es el remoto del servidor y
-        /// viceversa. Los puertos van en orden de red en los 2 bytes bajos del DWORD.
+        /// Reads a bounded snapshot of the Windows TCP owner table.
         /// </summary>
-        static int FindOwner(int af, int rowSize, (int Local, int Remote) portsAt, int pidAt,
-                             int clientPort, int serverPort)
+        static int FindOwner(int af, int tableClass, int rowSize, int pidAt, Predicate<IntPtr> matches)
         {
             int size = 0;
-            GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
-            for (int attempt = 0; attempt < 3; attempt++)
+            if (GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, tableClass, 0) != ERROR_INSUFFICIENT_BUFFER)
+                return 0;
+            for (int attempt = 0; attempt < 3 && size is >= 4 and <= MaximumTcpTableBytes; attempt++)
             {
-                var buf = Marshal.AllocHGlobal(size);
+                int allocated = size;
+                var buf = Marshal.AllocHGlobal(allocated);
                 try
                 {
-                    uint rc = GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+                    uint rc = GetExtendedTcpTable(buf, ref size, false, af, tableClass, 0);
                     if (rc == ERROR_INSUFFICIENT_BUFFER) continue;
                     if (rc != 0) return 0;
 
                     int rows = Marshal.ReadInt32(buf);
+                    if (rows < 0 || rows > (allocated - 4) / rowSize) return 0;
                     for (int i = 0; i < rows; i++)
                     {
                         var row = buf + 4 + i * rowSize;
-                        if (Port(row + portsAt.Local) == clientPort && Port(row + portsAt.Remote) == serverPort)
+                        if (matches(row))
                             return Marshal.ReadInt32(row + pidAt);
                     }
                     return 0;
@@ -106,5 +122,11 @@ namespace OpenStreamMS.Core.Helpers
         }
 
         static int Port(IntPtr p) => (Marshal.ReadByte(p) << 8) | Marshal.ReadByte(p + 1);
+
+        static bool AddressMatches(IntPtr p, byte[] expected, byte[] observed)
+        {
+            Marshal.Copy(p, observed, 0, observed.Length);
+            return observed.AsSpan().SequenceEqual(expected);
+        }
     }
 }

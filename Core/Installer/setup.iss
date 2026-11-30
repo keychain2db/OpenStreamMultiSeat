@@ -1,4 +1,4 @@
-﻿; OpenStreamMS — Inno Setup Script
+; OpenStreamMS — Inno Setup Script
 ; Requiere Inno Setup 6.7+ https://jrsoftware.org/isinfo.php (fondos y tema claro/oscuro: theme.iss)
 ;
 ; Antes de compilar ejecuta: build-installer.bat
@@ -89,7 +89,7 @@ Name: "{commondesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Parameters:
 [Run]
 ; 1. Instalar el servicio Windows (y registrar el tray en inicio automático)
 Filename: "{app}\{#AppExeName}"; Parameters: "--install --silent"; \
-  Flags: runhidden waituntilterminated; \
+  Flags: runhidden waituntilterminated logoutput; \
   StatusMsg: "{cm:StatusInstallService}"
 
 ; 1b. Driver de pantalla de los puestos, obligatorio (como el de DuoStream): no es una tarea que

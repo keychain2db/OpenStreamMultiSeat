@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using OpenStreamMS.Core.Api;
 using OpenStreamMS.Core.Helpers;
 using OpenStreamMS.Services;
@@ -31,7 +31,31 @@ switch (command)
         AttachParentConsole();
         Uninstall(silent: args.Contains("--silent"));
         break;
-    case "--purge-data":
+    case "--verify-installed-payload":
+    case "--snapshot-installed-payload":
+        AttachParentConsole();
+        try
+        {
+            if (command == "--snapshot-installed-payload")
+            {
+                if (args.Length != 2)
+                    throw new IOException("Specify a new installer snapshot destination.");
+                InstalledPayload.Snapshot(AppContext.BaseDirectory, args[1]);
+                Console.WriteLine("Created a verified installed application snapshot.");
+            }
+            else
+            {
+                InstalledPayload.Verify(AppContext.BaseDirectory);
+                Console.WriteLine("Installed application files match their inventory.");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            Console.Error.WriteLine(ex.Message);
+            Environment.ExitCode = 1;
+        }
+        break;    case "--purge-data":
         // Desinstalación con "borrar todos los datos": lo que queda fuera de la carpeta del programa.
         AttachParentConsole();
         RequireAdmin();

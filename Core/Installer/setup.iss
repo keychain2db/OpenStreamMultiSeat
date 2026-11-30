@@ -70,6 +70,9 @@ Name: "startservice"; Description: "{cm:TaskStartService}"; GroupDescription: "{
 ; RemoteIdd (pantalla de los puestos) no es una tarea: se instala siempre (ver [Run], 1b).
 
 [Files]
+; Recover with the Setup-owned helper from the protected temporary directory.
+Source: "Recovery\bin\installer\OpenStreamMS.Recovery.exe"; Flags: dontcopy
+Source: "publish\installer-files.json"; DestName: "OpenStreamMS.UpgradeInventory.json"; Flags: dontcopy
 ; Toda la salida de dotnet publish (runtime incluido)
 Source: "publish\*"; DestDir: "{app}"; Excludes: "service.config.json,\steam\osms-steamhook.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; El gancho de Steam lo carga steam.exe en las sesiones aisladas, que no es de {app} y sigue
@@ -90,6 +93,7 @@ Name: "{commondesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Parameters:
 ; 1. Instalar el servicio Windows (y registrar el tray en inicio automático)
 Filename: "{app}\{#AppExeName}"; Parameters: "--install --silent"; \
   Flags: runhidden waituntilterminated; \
+  Check: ShouldRunOpenStreamMS; \
   StatusMsg: "{cm:StatusInstallService}"
 
 ; 1b. Driver de pantalla de los puestos, obligatorio (como el de DuoStream): no es una tarea que
@@ -102,11 +106,13 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--install --silent"; \
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\remoteidd-pkg\uninstall.ps1"""; \
   Flags: runhidden waituntilterminated; \
+  Check: ShouldRunOpenStreamMS; \
   MinVersion: 10.0.18362; \
   StatusMsg: "{cm:StatusRemoveRemoteIdd}"
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\remoteidd-pkg\install.ps1"" -Package ""{app}\remoteidd-pkg"" -RefreshHz 60 -SkipTestSigningCheck"; \
   Flags: runhidden waituntilterminated; \
+  Check: ShouldRunOpenStreamMS; \
   MinVersion: 10.0.18362; \
   StatusMsg: "{cm:StatusInstallRemoteIdd}"
 
@@ -117,18 +123,21 @@ Filename: "powershell.exe"; \
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\osmspad-pkg\install.ps1"""; \
   Flags: runhidden waituntilterminated; \
+  Check: ShouldRunOpenStreamMS; \
   MinVersion: 10.0.19041; \
   StatusMsg: "{cm:StatusInstallOsmsPad}"
 
 ; 2. Iniciar el servicio (solo si el usuario marcó la tarea)
 Filename: "net.exe"; Parameters: "start ""{#AppService}"""; \
   Flags: runhidden waituntilterminated; \
+  Check: ShouldRunOpenStreamMS; \
   Tasks: startservice; \
   StatusMsg: "{cm:StatusStartService}"
 
 ; 3. Ofrecer arrancar el icono de bandeja al terminar
 Filename: "{app}\{#AppExeName}"; Parameters: "--open"; \
   Flags: nowait postinstall skipifsilent; \
+  Check: ShouldRunOpenStreamMS; \
   Description: "{cm:LaunchProgram,{#AppName}}"
 
 [UninstallRun]
@@ -164,14 +173,42 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--remove-deps"; \
 Type: files;     Name: "{app}\openstream*.log"
 
 [Code]
+type
+  TRecoveryStartupInfo = record
+    Size, Reserved, Desktop, Title, X, Y, XSize, YSize, XCount, YCount,
+      Fill, Flags: Cardinal;
+    ShowWindow, Reserved2Size: Word;
+    Reserved2, StdInput, StdOutput, StdError: Cardinal;
+  end;
+  TRecoveryProcessInfo = record
+    ProcessHandle, ThreadHandle: THandle;
+    ProcessId, ThreadId: Cardinal;
+  end;
+
+function CreateRecoveryProcess(Application, CommandLine: String;
+  ProcessSecurity, ThreadSecurity: Cardinal; InheritHandles: Integer; Flags: Cardinal;
+  Environment, CurrentDirectory: String; var Startup: TRecoveryStartupInfo;
+  var Process: TRecoveryProcessInfo): Integer;
+  external 'CreateProcessW@kernel32.dll stdcall setuponly';
+function WaitForRecoveryProcess(Handle: THandle; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall setuponly';
+function ReadRecoveryExitCode(Handle: THandle; var Code: Cardinal): Integer;
+  external 'GetExitCodeProcess@kernel32.dll stdcall setuponly';
+function CloseRecoveryHandle(Handle: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall setuponly';
+
 var
   ServiceWasRunning: Boolean;   // el servicio estaba en marcha antes de instalar
+  InstallFilesStarted: Boolean;
   InstallFinished:   Boolean;   // se llegó al final (ssPostInstall)
+  UpgradeSnapshotSaved: Boolean;
+  RecoveryFilesExtracted: Boolean;
+  RecoveryFailed: Boolean;
 
 // Detiene el servicio y mata todo proceso que se ejecute desde {app} (bandeja,
 // sunshine.exe y FreeRDP en cualquier sesión). Restart Manager no puede cerrar
 // servicios ni procesos de otras sesiones, y dejarían DLLs bloqueadas.
-procedure StopAppProcesses(const AppDir: String);
+procedure StopAppProcesses(const AppDir: String; CaptureServiceState: Boolean);
 var
   Script: String;
   ScriptFile: String;
@@ -192,18 +229,148 @@ begin
     if Exec('powershell.exe',
       '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptFile + '" -AppDir "' + AppDir + '"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-      ServiceWasRunning := ResultCode = 10;
+      if CaptureServiceState then ServiceWasRunning := ResultCode = 10;
+end;
+
+function RunInstallerRecovery(Command: String): Boolean;
+var
+  Helper, Arguments, Environment, PrivateDirectory: String;
+  Startup: TRecoveryStartupInfo;
+  Process: TRecoveryProcessInfo;
+  Code: Cardinal;
+begin
+  Result := False;
+  try
+    if not RecoveryFilesExtracted then
+    begin
+      ExtractTemporaryFile('OpenStreamMS.Recovery.exe');
+      ExtractTemporaryFile('OpenStreamMS.UpgradeInventory.json');
+      RecoveryFilesExtracted := True;
+    end;
+    Helper := ExpandConstant('{tmp}\OpenStreamMS.Recovery.exe');
+    PrivateDirectory := ExpandConstant('{tmp}');
+    Arguments := '"' + Helper + '" ' + Command + ' "' + ExpandConstant('{app}') + '"';
+    if Command = 'save-installer-upgrade' then
+      Arguments := Arguments + ' "' + ExpandConstant('{tmp}\OpenStreamMS.UpgradeInventory.json') + '"';
+    Environment := 'DOTNET_BUNDLE_EXTRACT_BASE_DIR=' + PrivateDirectory + #0 +
+      'DOTNET_EnableDiagnostics=0' + #0 +
+      'ProgramData=' + ExpandConstant('{commonappdata}') + #0 +
+      'SystemDrive=' + ExtractFileDrive(ExpandConstant('{win}')) + #0 +
+      'SystemRoot=' + ExpandConstant('{win}') + #0 +
+      'TEMP=' + PrivateDirectory + #0 + 'TMP=' + PrivateDirectory + #0 +
+      'windir=' + ExpandConstant('{win}') + #0#0;
+    Startup.Size := 68;
+    Startup.Reserved := 0;
+    Startup.Desktop := 0;
+    Startup.Title := 0;
+    Startup.X := 0;
+    Startup.Y := 0;
+    Startup.XSize := 0;
+    Startup.YSize := 0;
+    Startup.XCount := 0;
+    Startup.YCount := 0;
+    Startup.Fill := 0;
+    Startup.Flags := 0;
+    Startup.ShowWindow := 0;
+    Startup.Reserved2Size := 0;
+    Startup.Reserved2 := 0;
+    Startup.StdInput := 0;
+    Startup.StdOutput := 0;
+    Startup.StdError := 0;
+    if CreateRecoveryProcess(Helper, Arguments, 0, 0, 0, $08000400,
+        Environment, ExpandConstant('{sys}'), Startup, Process) = 0 then
+    begin
+      Log('Could not launch the installer recovery helper for ' + Command + '.');
+      Exit;
+    end;
+    try
+      if WaitForRecoveryProcess(Process.ProcessHandle, $FFFFFFFF) <> 0 then Exit;
+      if ReadRecoveryExitCode(Process.ProcessHandle, Code) = 0 then Exit;
+      Log('Installer recovery ' + Command + ' returned ' + IntToStr(Integer(Code)) + '.');
+      Result := Code = 0;
+    finally
+      CloseRecoveryHandle(Process.ThreadHandle);
+      CloseRecoveryHandle(Process.ProcessHandle);
+    end;
+  except
+    Log('Installer recovery failed: ' + GetExceptionMessage());
+  end;
+end;
+
+function RecoverInstallerUpgrade: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := UpgradeSnapshotSaved and RunInstallerRecovery('recover-installer-upgrade');
+  if not Result then Exit;
+  Result := RunInstallerRecovery('discard-installer-upgrade');
+  if not Result then Exit;
+  if ServiceWasRunning then
+  begin
+    Result := Exec(ExpandConstant('{sys}\net.exe'), 'start "{#AppService}"', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+    if not Result then Log('The restored OpenStreamMS service could not be restarted.');
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopAppProcesses(ExpandConstant('{app}'));
+  StopAppProcesses(ExpandConstant('{app}'), True);
+  if FileExists(ExpandConstant('{app}\OpenStreamMS.exe')) then
+  begin
+    if not RunInstallerRecovery('recover-installer-upgrade') or
+        not RunInstallerRecovery('discard-installer-upgrade') or
+        not RunInstallerRecovery('save-installer-upgrade') then
+    begin
+      Log('The existing OpenStreamMS installation could not be snapshotted for upgrade.');
+      Result := CustomMessage('RecoverySetupFailed');
+      Exit;
+    end;
+    UpgradeSnapshotSaved := True;
+  end;
   Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then InstallFinished := True;
+  if CurStep = ssInstall then InstallFilesStarted := True;
+  if CurStep = ssPostInstall then
+  begin
+    InstallFinished := True;
+    if not RunInstallerRecovery('verify') then
+    begin
+      RecoveryFailed := True;
+      if UpgradeSnapshotSaved then
+      begin
+        if not RecoverInstallerUpgrade then
+          Log('The installer payload failed verification and automatic rollback failed. The service remains stopped.');
+      end
+      else
+        Log('The installer payload failed verification and no previous snapshot exists. The service remains stopped.');
+      SuppressibleMsgBox(CustomMessage('RecoverySetupFailed'), mbError, MB_OK, IDOK);
+    end;
+  end;
+  if (CurStep = ssDone) and UpgradeSnapshotSaved and not RecoveryFailed then
+    if not RunInstallerRecovery('discard-installer-upgrade') then
+    begin
+      RecoveryFailed := True;
+      Log('The verified upgrade could not retire its recovery snapshot; attempting rollback.');
+      StopAppProcesses(ExpandConstant('{app}'), False);
+      if not RecoverInstallerUpgrade then
+        Log('Automatic rollback failed. The service remains stopped and its snapshot is retained.');
+      SuppressibleMsgBox(CustomMessage('RecoverySetupFailed'), mbError, MB_OK, IDOK);
+    end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if RecoveryFailed then Result := 1;
+end;
+
+function ShouldRunOpenStreamMS(): Boolean;
+begin
+  Result := not RecoveryFailed;
 end;
 
 // Instalación cancelada o deshecha (p. ej. un fichero en uso en modo silencioso) después de
@@ -213,7 +380,20 @@ var
   ResultCode: Integer;
 begin
   if ServiceWasRunning and not InstallFinished then
-    Exec(ExpandConstant('{sys}\net.exe'), 'start "{#AppService}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  begin
+    if InstallFilesStarted then
+    begin
+      if not RecoverInstallerUpgrade then
+      begin
+        Log('OpenStreamMS files may have been replaced. Service restart was skipped because verified recovery failed.');
+        Exit;
+      end;
+    end
+    else
+    begin
+      Exec(ExpandConstant('{sys}\net.exe'), 'start "{#AppService}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
 end;
 
 // El driver de pantalla (RemoteIdd), que se instala siempre, cambia TermService: entra en
@@ -297,7 +477,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopAppProcesses(ExpandConstant('{app}'));
+    StopAppProcesses(ExpandConstant('{app}'), False);
   // Lo que generó el programa (sessions\, sessions.json, seats.json, service.config.json…)
   // no lo instaló el setup y Inno no lo borra solo.
   if (CurUninstallStep = usPostUninstall) and PurgeData then

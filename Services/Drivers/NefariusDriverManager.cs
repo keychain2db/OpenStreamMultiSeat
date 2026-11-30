@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using OpenStreamMS.Services.Localization;
 
@@ -27,15 +27,11 @@ public record DriverStatus(
 /// <summary>
 /// Gestiona la instalación de un driver firmado de nefarius (ViGEmBus, HidHide):
 /// usa el instalador incluido con OpenStreamMS (<c>drivers\&lt;prefijo&gt;*.exe</c>, lo
-/// descarga build-installer.bat) o, si no está, descarga la última release de GitHub,
-/// y lo ejecuta en modo silencioso.
+/// descarga build-installer.bat), verifica su hash fijado y lo ejecuta en modo silencioso.
 /// </summary>
 public abstract class NefariusDriverManager
 {
-    private const string UserAgent   = "OpenStreamMS";
     private const int    MaxLogLines = 500;
-
-    private static readonly HttpClient _http = BuildHttpClient();
 
     private readonly object _sync = new();
     private readonly List<string> _log = new();
@@ -45,14 +41,10 @@ public abstract class NefariusDriverManager
 
     /// <summary>Nombre para logs y mensajes ("ViGEmBus").</summary>
     public abstract string Name { get; }
-    /// <summary>Repositorio de GitHub con las releases ("nefarius/ViGEmBus").</summary>
-    protected abstract string GithubRepo { get; }
     /// <summary>Nombre del servicio del driver.</summary>
     protected abstract string ServiceName { get; }
     /// <summary>Texto que contiene su DisplayName en Agregar o quitar programas.</summary>
     protected abstract string DisplayNameMatch { get; }
-    /// <summary>Prefijo del instalador incluido en <c>drivers\</c> y del asset de la release.</summary>
-    protected abstract string InstallerPrefix { get; }
 
     // ── API pública ──────────────────────────────────────────────────────────
 
@@ -88,30 +80,16 @@ public abstract class NefariusDriverManager
     {
         await RunExclusiveAsync("install", async () =>
         {
-            string installer;
-            bool   downloaded = false;
-            if (BundledInstaller() is { } bundled)
-            {
-                installer = bundled;
-                AppendLog(BackendText.Get("driver.bundledInstaller", installer));
-            }
-            else
-            {
-                AppendLog(BackendText.Get("driver.downloadingLatest", GithubRepo));
-                var (assetUrl, assetName) = await FetchLatestInstallerUrlAsync(ct);
-                AppendLog(BackendText.Get("driver.asset", assetName));
-
-                installer = Path.Combine(Path.GetTempPath(), $"OpenStreamMS_{assetName}");
-                await DownloadAsync(assetUrl, installer, ct);
-                downloaded = true;
-                AppendLog(BackendText.Get("driver.downloadedTo", installer));
-            }
-
-            // Los argumentos dependen de con qué está hecho el instalador, no del driver.
+            var dependency = GetPinnedDependency(Name);
+            var installer = Path.Combine(AppContext.BaseDirectory, "drivers", dependency.FileName);
+            // No descargar ni ejecutar código no fijado desde el servicio. El empaquetador
+            // incluye el archivo verificado; si falta, el administrador debe reponerlo.
+            // Mantener el fichero abierto impide escrituras y borrados durante la ejecución.
+            using var verified = OpenVerifiedInstaller(installer, dependency.Sha256);
+            AppendLog(BackendText.Get("driver.bundledInstaller", installer));
             var installArgs = SilentInstallArgs(installer);
             AppendLog(BackendText.Get("driver.runningSilentInstaller", installArgs));
             var exit = await RunProcessAsync(installer, installArgs, Path.GetDirectoryName(installer)!, ct);
-            if (downloaded) try { File.Delete(installer); } catch { }
 
             InterpretExitCode(exit, installing: true);
         });
@@ -145,12 +123,35 @@ public abstract class NefariusDriverManager
 
     // ── Implementación interna ───────────────────────────────────────────────
 
-    private string? BundledInstaller()
+    internal sealed record PinnedDependency(string Name, string FileName, string Url, string Sha256);
+
+    internal static PinnedDependency GetPinnedDependency(string name)
     {
-        var dir = Path.Combine(AppContext.BaseDirectory, "drivers");
-        return Directory.Exists(dir)
-            ? Directory.GetFiles(dir, $"{InstallerPrefix}*.exe").OrderDescending().FirstOrDefault()
-            : null;
+        using var stream = typeof(NefariusDriverManager).Assembly.GetManifestResourceStream(
+            "OpenStreamMS.ControllerDependencies.json")
+            ?? throw new InvalidOperationException("Missing controller dependency manifest.");
+        var entries = JsonSerializer.Deserialize<PinnedDependency[]>(stream)
+            ?? throw new InvalidOperationException("Invalid controller dependency manifest.");
+        return entries.Single(entry => entry.Name == name);
+    }
+
+    internal static FileStream OpenVerifiedInstaller(string path, string expectedHash)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Controller installer must not be a reparse point.");
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream), Convert.FromHexString(expectedHash)))
+                throw new InvalidDataException("Controller installer SHA-256 mismatch. Reinstall from a verified package.");
+            stream.Position = 0;
+            return stream;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
 
     private void InterpretExitCode(int exit, bool installing)
@@ -218,41 +219,6 @@ public abstract class NefariusDriverManager
             AppendLog(BackendText.Get("driver.log.end", action, DateTime.Now.ToString("HH:mm:ss")));
             _busy = false;
         }
-    }
-
-    private static HttpClient BuildHttpClient()
-    {
-        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-        c.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        c.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-        return c;
-    }
-
-    private async Task<(string Url, string Name)> FetchLatestInstallerUrlAsync(CancellationToken ct)
-    {
-        var apiUrl = $"https://api.github.com/repos/{GithubRepo}/releases/latest";
-        using var resp = await _http.GetAsync(apiUrl, ct);
-        resp.EnsureSuccessStatusCode();
-        await using var s = await resp.Content.ReadAsStreamAsync(ct);
-        using var doc = await JsonDocument.ParseAsync(s, cancellationToken: ct);
-
-        foreach (var asset in doc.RootElement.GetProperty("assets").EnumerateArray())
-        {
-            var name = asset.GetProperty("name").GetString() ?? "";
-            if (name.StartsWith(InstallerPrefix, StringComparison.OrdinalIgnoreCase) &&
-                name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                return (asset.GetProperty("browser_download_url").GetString()!, name);
-        }
-        throw new InvalidOperationException(BackendText.Get("driver.noInstallerFound", GithubRepo));
-    }
-
-    private static async Task DownloadAsync(string url, string destPath, CancellationToken ct)
-    {
-        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-        await using var src = await resp.Content.ReadAsStreamAsync(ct);
-        await using var dst = File.Create(destPath);
-        await src.CopyToAsync(dst, ct);
     }
 
     private async Task<int> RunProcessAsync(string fileName, string args, string workingDir, CancellationToken ct)
@@ -459,10 +425,8 @@ public abstract class NefariusDriverManager
 public sealed class ViGEmBusManager : NefariusDriverManager
 {
     public override string Name => "ViGEmBus";
-    protected override string GithubRepo       => "nefarius/ViGEmBus";
     protected override string ServiceName      => "ViGEmBus";
     protected override string DisplayNameMatch => "ViGEm";       // "ViGEm Bus Driver"
-    protected override string InstallerPrefix  => "ViGEmBus_";
 }
 
 /// <summary>
@@ -472,8 +436,6 @@ public sealed class ViGEmBusManager : NefariusDriverManager
 public sealed class HidHideManager : NefariusDriverManager
 {
     public override string Name => "HidHide";
-    protected override string GithubRepo       => "nefarius/HidHide";
     protected override string ServiceName      => "HidHide";
     protected override string DisplayNameMatch => "HidHide";
-    protected override string InstallerPrefix  => "HidHide_";
 }

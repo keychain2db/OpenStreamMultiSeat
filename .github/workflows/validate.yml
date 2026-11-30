@@ -140,7 +140,8 @@ jobs:
             -DNPM_OFFLINE=OFF \
             -DCMAKE_BUILD_TYPE=Debug
           cmake --build apollo-build --parallel 4
-          (cd apollo-build/tests && ./test_sunshine.exe)
+          # Hosted runners have no default audio endpoint; retain device-independent audio tests.
+          (cd apollo-build/tests && ./test_sunshine.exe '--gtest_filter=-Configurations/AudioTest.TestEncode*')
           ctest --test-dir apollo-build/tests/remoteidd --output-on-failure --no-tests=error
   portable:
     name: Portable source tests

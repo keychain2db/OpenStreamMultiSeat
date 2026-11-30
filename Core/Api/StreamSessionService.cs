@@ -1045,10 +1045,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             // guardados a la vez choquen entre sí.
             lock (_saveLock)
             {
-                var tmp = SessionsFile + ".tmp";
-                File.WriteAllText(tmp, json);
-                SecureFile.RestrictToAdmins(tmp);   // lleva contraseñas: protegido antes de ocupar su sitio
-                File.Move(tmp, SessionsFile, overwrite: true);
+                SecureFile.WriteAllText(SessionsFile, json);
             }
         }
         catch (Exception ex)
@@ -1068,8 +1065,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         try
         {
             var backup = $"{SessionsFile}.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}";
-            File.Copy(SessionsFile, backup, overwrite: true);
-            SecureFile.RestrictToAdmins(backup);
+            SecureFile.Copy(SessionsFile, backup);
             Logger.Warning($"[SessionService] Copia del fichero ilegible guardada en '{backup}'.");
         }
         catch (Exception ex)

@@ -94,8 +94,7 @@ namespace OpenStreamMS.Core.Helpers
                     RdpBackground = true,
                     VddEnabled    = false,
                 };
-                File.WriteAllText(ConfigFile, JsonSerializer.Serialize(def, JsonOpts));
-                SecureFile.RestrictToAdmins(ConfigFile);
+                SecureFile.WriteAllText(ConfigFile, JsonSerializer.Serialize(def, JsonOpts));
                 Console.WriteLine($"[Config] Creado config por defecto en: {ConfigFile}");
                 return def;
             }
@@ -119,10 +118,7 @@ namespace OpenStreamMS.Core.Helpers
             // truncado (el servicio no arrancaría). El lock evita que dos guardados choquen.
             lock (SaveLock)
             {
-                var tmp = ConfigFile + ".tmp";
-                File.WriteAllText(tmp, json);
-                SecureFile.RestrictToAdmins(tmp);   // lleva el hash y el secreto: protegido antes de ocupar su sitio
-                File.Move(tmp, ConfigFile, overwrite: true);
+                SecureFile.WriteAllText(ConfigFile, json);
             }
         }
 

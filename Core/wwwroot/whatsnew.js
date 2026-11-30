@@ -29,11 +29,22 @@ async function dismissWhatsNew() {
 }
 
 async function whatsNewDismissedOnServer() {
+  const controller = new AbortController();
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(false), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch('/api/settings', { credentials: 'same-origin', cache: 'no-store' });
-    if (!res.ok) return false;
-    return (await res.json()).whatsNewDismissed === WHATS_NEW_VERSION;
+    const read = async () => {
+      const res = await fetch('/api/settings', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+      if (controller.signal.aborted || !res.ok) return false;
+      return (await res.json())?.whatsNewDismissed === WHATS_NEW_VERSION;
+    };
+    // The deadline covers both the request and decoding, even if transport ignores abort.
+    const dismissed = await Promise.race([read(), cancelled]);
+    return !controller.signal.aborted && dismissed;
   } catch { return false; }
+  finally { clearTimeout(deadline); }
 }
 
 function openWhatsNew(step = 0) {
@@ -187,9 +198,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (location.hash === '#whatsnew') { openWhatsNew(); return; }
   let seen = whatsNewSeen();
   if (!seen && await whatsNewDismissedOnServer()) { markWhatsNewSeen(); seen = true; }
+  // The user may have opened and closed the modal while the lookup was pending.
+  seen = seen || whatsNewSeen();
   if (!seen) byId('wn-badge')?.classList.add('wn-badge-new');
   if (seen || /^#guide/.test(location.hash)) return;
   setTimeout(() => {
+    if (whatsNewSeen() || /^#guide/.test(location.hash)) return;
     if (document.querySelector('.modal-backdrop:not(.hidden)')) return;   // otra ventana abierta: ya se verá desde la píldora
     openWhatsNew();
   }, 700);

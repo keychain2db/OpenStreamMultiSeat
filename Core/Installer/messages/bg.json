@@ -2,7 +2,7 @@
   "GroupService": "услуга:",
   "TaskStartService": "Стартирайте услугата веднага след инсталирането",
   "IconComment": "OpenStreamMS",
-  "StatusInstallService": "Регистриране на услугата Windows и инсталиране на драйвери (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Регистриране на услугата Windows...",
   "StatusRemoveRemoteIdd": "Премахване на предишния драйвер за дисплей (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Инсталиране на драйвера на дисплея на работната станция (RemoteIdd)...",
   "StatusStartService": "Стартиране на услугата...",

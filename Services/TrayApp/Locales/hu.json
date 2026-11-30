@@ -19,9 +19,6 @@
   "state.Error": "Hiba",
   "pair.title": "Párosítási kérés",
   "pair.body": "{0} párosítani akar a '{1}'-vel. Kattintson a PIN belépéséhez.",
-  "pair.tvNamed": "A TV {0}",
-  "pair.tvAt": "A TV a {0}-nál",
   "pair.deviceAt": "Eszköz {0}",
-  "pair.tv": "A TV Moonlight WebRTC",
   "pair.device": "A Moonlight készülék"
 }

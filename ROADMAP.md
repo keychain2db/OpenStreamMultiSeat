@@ -125,15 +125,13 @@ Windows) and network compartments (undocumented, container-only).
 driver instead of hooking Microsoft's `RdpIdd.dll` the way DuoStream does. Frames leave the
 driver's swapchain to Sunshine over shared memory, bypassing RDP's own video path.
 
-**Status: working on a real seat and offered as an optional installer task.** The first real-seat
-test (1920×1080, Moonlight at a steady 60 Hz, no dropped frames) passed; the UAC secure desktop no
-longer turns the stream black, and auto capture picks `remoteidd` whenever the provider is active.
-It still uses a test certificate, needs a PC that accepts its protocol provider (RemoteIdd is taken out of
-RDP-Tcp when RDP-Tcp does not listen with it) and takes effect after a restart. Pending: attestation signing for real
-installs. Everything lives in
-`Native/RemoteIdd/` — start with `GUIA.md`. `build.cmd` builds against the official WDK NuGet
-package (no WDK install) and runs the tests: frame hand-off contract, cross-process GPU
-performance (4K240 present→pixel p99 ≈ 0.6 ms) and the protocol provider with fakes.
+**Current qualification status:** the older implementation had real-seat tests,
+but those results do not qualify the Apollo/named-channel integration. Ordinary
+startup remains gated, test-signed driver packages are no longer included in the
+installer, and [legacy removal](Native/RemoteIdd/LEGACY-REMOVAL.md) requires
+independent review. The native build and portable contracts exist; Windows
+compilation, trusted signing, driver/provider compatibility and end-to-end
+streaming and recording qualification remain pending.
 
 **How the blocker was solved, with documented APIs only:** an RDS protocol provider
 (`OsmsRdsProvider.dll`) wraps Microsoft's own RDP protocol (`rdpcorets`) and answers only

@@ -45,6 +45,111 @@ namespace OpenStreamMS.Core.Helpers
             }
         }
 
+        // For service-owned backup directories, create with the final DACL instead of
+        // inheriting ProgramData permissions until the next service restart.
+        internal static void EnsureAdminDirectory(string path)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            if (!identity.IsSystem)
+            {
+                Directory.CreateDirectory(path);
+                return;
+            }
+            var directory = new DirectoryInfo(path);
+            for (var parent = directory.Parent; parent is not null; parent = parent.Parent)
+                RejectReparsePoint(parent.FullName);
+            // A private child DACL alone is insufficient if an untrusted owner or a
+            // DELETE_CHILD grant on its parent can replace the entire directory.
+            RequireAdminControlledParent(directory.Parent!);
+            if (directory.Exists)
+            {
+                RestrictToAdmins(path);
+                return;
+            }
+            const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            var security = new DirectorySecurity();
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            security.SetOwner(system);
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
+            directory.Create(security);
+            // If the name appeared during creation, do not assume the supplied DACL won.
+            RestrictToAdmins(path);
+        }
+
+        private static void RequireAdminControlledParent(DirectoryInfo parent)
+        {
+            var security = parent.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+            RequireInspectableDacl(security);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            bool Trusted(IdentityReference? sid) => sid is not null && (sid.Equals(system) || sid.Equals(admins));
+            if (!Trusted(security.GetOwner(typeof(SecurityIdentifier))))
+                throw new IOException("The pairing backup parent is not owned by SYSTEM or Administrators.");
+
+            const FileSystemRights unsafeRights = FileSystemRights.DeleteSubdirectoriesAndFiles |
+                FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership |
+                FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow ||
+                    rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) || Trusted(rule.IdentityReference)) continue;
+                if ((rule.FileSystemRights & unsafeRights) != 0)
+                    throw new IOException("The pairing backup parent grants unsafe directory rights to an untrusted principal.");
+            }
+        }
+
+        // GetAccessRules only exposes conventional access rules. A null DACL
+        // grants full access and a conditional/unknown ACE cannot be proven safe
+        // by inspecting that projection. Reject both before evaluating rights.
+        internal static void RequireInspectableDacl(FileSystemSecurity security)
+        {
+            var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+            if (!descriptor.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclPresent) || descriptor.DiscretionaryAcl is not { } dacl)
+                throw new IOException("Refusing an absent or null discretionary ACL.");
+            foreach (GenericAce ace in dacl)
+                if (ace is not CommonAce common || common.IsCallback ||
+                    common.AceQualifier is not (AceQualifier.AccessAllowed or AceQualifier.AccessDenied))
+                    throw new IOException("Refusing an ACL containing an unsupported access-control entry.");
+        }
+
+        // A privileged purge may only traverse a tree whose names and ACLs are
+        // controlled by trusted administrators. Do not "repair" an untrusted
+        // existing tree, follow reparse points or change file attributes.
+        internal static void RequireAdminControlledPurgeTree(string path)
+        {
+            var root = new DirectoryInfo(Path.GetFullPath(path));
+            for (var parent = root.Parent; parent is not null; parent = parent.Parent)
+            {
+                RejectReparsePoint(parent.FullName);
+                RequireAdminControlledParent(parent);
+            }
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            bool Trusted(IdentityReference? sid) => sid is not null && (sid.Equals(system) || sid.Equals(admins));
+            const FileSystemRights allowed = FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
+            var pending = new Stack<FileSystemInfo>();
+            pending.Push(root);
+            while (pending.TryPop(out var item))
+            {
+                RejectReparsePoint(item.FullName);
+                var security = item is DirectoryInfo directory
+                    ? (FileSystemSecurity)directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner)
+                    : ((FileInfo)item).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+                RequireInspectableDacl(security);
+                if (!Trusted(security.GetOwner(typeof(SecurityIdentifier))) ||
+                    security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
+                        rule.AccessControlType == AccessControlType.Allow && !Trusted(rule.IdentityReference) &&
+                        !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
+                        (rule.FileSystemRights & ~allowed) != 0))
+                    throw new IOException($"Refusing to purge a tree with untrusted ownership or write access: {item.FullName}");
+                if (item is DirectoryInfo children)
+                    foreach (var child in children.EnumerateFileSystemInfos()) pending.Push(child);
+            }
+        }
+
         // El fichero nace con su DACL definitiva; nunca escribir secretos y protegerlos después.
         // El temporal es único, de creación exclusiva y vive en el mismo directorio del destino.
         public static void WriteAllText(string path, string text) => WriteAtomic(path, stream =>

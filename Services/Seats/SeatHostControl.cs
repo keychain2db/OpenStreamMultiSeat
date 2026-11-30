@@ -1,7 +1,6 @@
+using Microsoft.Win32.SafeHandles;
 using OpenStreamMS.Core.Helpers;
 using System.IO.Pipes;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -19,6 +18,8 @@ public static class SeatHostControl
 
     private static NamedPipeServerStream? _serverPipe;
     private static SeatChannel? _serverChannel;
+    private static SafeProcessHandle? _serverProcess;
+    private static RdpSessionCreator.RdpLogonBinding? _serverBinding;
     private static readonly object _serverLock = new();
     private static volatile bool _serverRunning;
 
@@ -34,22 +35,15 @@ public static class SeatHostControl
         {
             try
             {
-                var security = new PipeSecurity();
-                security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                    PipeAccessRights.FullControl, AccessControlType.Allow));
-                security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-                    PipeAccessRights.ReadWrite, AccessControlType.Allow));
+                var binding = HandleBroker.CaptureConsole();
+                using var server = SeatPipes.CreateServer(PipeName, binding.AccountSid);
 
-                var server = NamedPipeServerStreamAcl.Create(
-                    PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous, 65536, 65536, security);
-
-                await server.WaitForConnectionAsync(ct);
+                await WaitForConsoleOperation(server.WaitForConnectionAsync(ct), binding, ct);
 
                 // El icono de bandeja arranca en todas las sesiones (también en las de los
                 // puestos y las de streaming): solo el de la consola puede ser el presentador.
                 int clientPid = LocalCaller.PipeClientPid(server);
-                if (!LocalCaller.IsInConsoleSession(clientPid))
+                if (!SeatPipes.ClientInSession(server, binding.SessionId))
                 {
                     server.Dispose();
                     Logger.Warning($"[Seats] Canal de control de anfitrión: rechazado el proceso {clientPid}, no está en la consola.");
@@ -57,22 +51,27 @@ public static class SeatHostControl
                     continue;
                 }
 
+                HandleBroker.RequireConsole(binding);
+                using var process = HandleBroker.BindTray(clientPid, binding);
+                if (LocalCaller.PipeClientPid(server) != clientPid || !HandleBroker.IsLivePeer(process, clientPid))
+                    throw new UnauthorizedAccessException("Tray control peer changed.");
                 lock (_serverLock)
                 {
+                    _serverProcess = process;
+                    _serverBinding = binding;
                     _serverPipe?.Dispose();
                     _serverPipe = server;
                     _serverChannel = new SeatChannel(server);
                 }
                 Logger.Log("[Seats] TrayApp conectado al canal de control de anfitrión.");
 
-                // Leer mensajes hasta que se desconecte
-                while (_serverRunning && !ct.IsCancellationRequested)
-                {
-                    var msg = _serverChannel.Receive();
-                    if (msg is null) break;
-                }
+                // This channel is service-to-tray only. Read at most one
+                // byte to notice disconnect; no client message is authorized.
+                var read = server.ReadAsync(new byte[1].AsMemory(), ct).AsTask();
+                await WaitForConsoleOperation(read, binding, ct);
+                if (await read != 0) throw new InvalidDataException("Unexpected tray control traffic.");
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 if (_serverRunning)
@@ -85,12 +84,38 @@ public static class SeatHostControl
             {
                 lock (_serverLock)
                 {
+                    _serverProcess = null;
+                    _serverBinding = null;
                     _serverChannel?.Dispose();
                     _serverChannel = null;
                     _serverPipe?.Dispose();
                     _serverPipe = null;
                 }
             }
+        }
+    }
+
+    private static async Task WaitForConsoleOperation(Task operation,
+        RdpSessionCreator.RdpLogonBinding binding, CancellationToken ct)
+    {
+        // The caller owns the pipe and disposes it on failure, including an
+        // outstanding async accept/read. Observe a later cancellation fault.
+        try
+        {
+            while (!operation.IsCompleted)
+            {
+                await Task.WhenAny(operation, Task.Delay(1000, ct));
+                ct.ThrowIfCancellationRequested();
+                HandleBroker.RequireConsole(binding);
+            }
+            await operation;
+            HandleBroker.RequireConsole(binding);
+        }
+        catch
+        {
+            _ = operation.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
         }
     }
 
@@ -109,12 +134,12 @@ public static class SeatHostControl
     /// Pide al proceso anfitrión que abra el puesto. Si TrayApp no está conectado,
     /// lanza <c>OpenStreamMS.exe --seat-host &lt;pipeName&gt; &lt;seatId&gt;</c> en la sesión de consola.
     /// </summary>
-    public static void RequestOpenSeat(
+    internal static SafeProcessHandle RequestOpenSeat(
         Guid seatId,
         string hostPipeName,
         SeatMonitor? monitor,
         string? audioOutId,
-        IReadOnlyList<SeatDevice> devices)
+        IReadOnlyList<SeatDevice> devices, RdpSessionCreator.RdpLogonBinding binding)
     {
         var msg = new JsonObject
         {
@@ -128,45 +153,48 @@ public static class SeatHostControl
 
         lock (_serverLock)
         {
-            if (_serverChannel is not null && _serverPipe is { IsConnected: true })
+            if (_serverChannel is not null && _serverPipe is { IsConnected: true } &&
+                _serverProcess is not null && _serverBinding == binding)
             {
+                HandleBroker.RequirePresenter(_serverProcess, binding);
+                if (!HandleBroker.IsLivePeer(_serverProcess, LocalCaller.PipeClientPid(_serverPipe)) ||
+                    !SeatPipes.ClientInSession(_serverPipe, binding.SessionId))
+                    throw new UnauthorizedAccessException("Tray control peer changed.");
+                var retained = HandleBroker.Retain(_serverProcess);
                 try
                 {
-                    _serverChannel.SendJson(msg);
-                    Logger.Log($"[Seats] Orden 'open_seat' enviada a TrayApp para puesto {seatId}.");
-                    return;
+                    _serverChannel.SendControlJson(msg);
+                    return retained;
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"[Seats] No se pudo enviar 'open_seat' a TrayApp: {ex.Message}");
-                }
+                catch { retained.Dispose(); throw; } // Do not launch another host after an ambiguous send.
             }
         }
 
-        // Si TrayApp no está conectado, lanzar proceso independiente en la consola
-        if (ConsoleSession.TryGetUser(out uint consoleId, out _, out _))
+        HandleBroker.RequireConsole(binding);
+        SafeProcessHandle? launched = null;
+        try
         {
-            Logger.Log($"[Seats] TrayApp no conectado; lanzando presentador independiente en sesión de consola {consoleId}...");
-            new ProcessInSession().LaunchInSession(
-                consoleId,
-                Environment.ProcessPath!,
-                $"--seat-host {hostPipeName} {seatId}");
+            new ProcessInSession().LaunchInSession(binding.SessionId, Environment.ProcessPath!,
+                $"--seat-host {hostPipeName} {seatId}", expectedAccountSid: binding.AccountSid,
+                expectedLogonId: binding.LogonId, retainProcessHandle: h => launched = h);
+            var process = launched ?? throw new InvalidOperationException("Presenter process handle was not retained.");
+            HandleBroker.RequirePresenter(process, binding);
+            return process;
         }
-        else
-        {
-            Logger.Warning("[Seats] No hay ningún usuario con sesión iniciada en la consola física.");
-        }
+        catch { launched?.Dispose(); throw; }
     }
 
     public static void RequestCloseSeat(Guid seatId)
     {
         lock (_serverLock)
         {
-            if (_serverChannel is not null && _serverPipe is { IsConnected: true })
+            if (_serverChannel is not null && _serverPipe is { IsConnected: true } &&
+                _serverProcess is not null && _serverBinding is not null)
             {
                 try
                 {
-                    _serverChannel.SendJson(new JsonObject
+                    HandleBroker.RequirePresenter(_serverProcess, _serverBinding);
+                    _serverChannel.SendControlJson(new JsonObject
                     {
                         ["op"] = "close_seat",
                         ["seatId"] = seatId.ToString()
@@ -201,7 +229,7 @@ public static class SeatHostControl
                     continue;
                 }
 
-                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                using var client = SeatPipes.CreateClient(PipeName);
                 await client.ConnectAsync(5000, ct);
                 SeatPipes.RequireServiceServer(client);
                 using var channel = new SeatChannel(client);
@@ -209,7 +237,7 @@ public static class SeatHostControl
 
                 while (!ct.IsCancellationRequested)
                 {
-                    var msg = channel.Receive();
+                    var msg = channel.Receive(SeatChannel.ControlHeader);
                     if (msg is null) break;
 
                     if (msg.Value.Type == SeatMsg.Json)

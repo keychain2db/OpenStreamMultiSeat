@@ -75,6 +75,7 @@ public static class SeatEndpoints
              {
                  try { return Results.Ok(ToDto(mgr.Create(FromRequest(new Seat(), req)))); }
                  catch (ArgumentException ex) { return Results.BadRequest(ex.Message); }
+                 catch (InvalidOperationException ex) { return Results.BadRequest(ex.Message); }
              })
              .WithSummary("Crea un puesto.");
 
@@ -99,6 +100,7 @@ public static class SeatEndpoints
              {
                  try { mgr.Delete(id); return Results.NoContent(); }
                  catch (KeyNotFoundException) { return Results.NotFound(); }
+                 catch (InvalidOperationException ex) { return Results.BadRequest(ex.Message); }
              })
              .WithSummary("Borra un puesto.");
 

@@ -13,7 +13,7 @@ using System.Security.Principal;
 
 const string ServiceName    = "OpenStreamMS";
 const string ServiceDisplay = "OpenStreamMS - Game Streaming Service";
-const string ServiceDesc    = "Creates an RDP session for the streaming user and launches Sunshine in it.";
+const string ServiceDesc    = "Creates an RDP session for the streaming user and launches Apollo in it.";
 
 // Se instala y desinstala con OpenStreamMS-Setup.exe (Inno Setup), que llama a estos comandos.
 var command = args.Length > 0 ? args[0].ToLowerInvariant() : "--help";
@@ -57,7 +57,7 @@ switch (command)
         }
         break;
     case "--purge-data":
-        // Desinstalación con "borrar todos los datos": lo que queda fuera de la carpeta del programa.
+        // Verified external data cleanup; DataPurge confirms service shutdown.
         AttachParentConsole();
         RequireAdmin();
         RunSc("stop", ServiceName);   // que no vuelva a crear lo que se borra
@@ -69,6 +69,9 @@ switch (command)
     case "--open":
         // Menú Inicio y escritorio: el panel en su ventana (y el icono de bandeja si no estaba).
         RunTray(showWindow: true);
+        break;
+    case "--prepare-steam-profile":
+        Environment.Exit(SteamIsolation.PrepareCurrentUserProfile());
         break;
     case "--audio-relay":
         // Sesiones compuestas: lleva el sonido de un miembro a la sesión del teclado (lo lanza el servicio).
@@ -145,16 +148,26 @@ switch (command)
 
 static async Task RunService(string[] args)
 {
-    // Protect the existing configuration before reading it as SYSTEM.
+    // Close legacy ingress even if the configuration is corrupt or cannot be decrypted.
+    if (WindowsIdentity.GetCurrent().IsSystem)
+    {
+        RemoveApiFirewallRule();
+        StreamingFirewall.RemoveAll();
+    }
+
+    // Protect sensitive configuration before reading it as SYSTEM.
     SecureFile.RestrictToAdmins(ServiceConfig.FilePath);
     var config = ServiceConfig.Load();
+    var managementPolicy = new ManagementRequestPolicy(config.ManagementHttpsAuthority);
     Logger.SetThreshold(config.LogThreshold);
+    var initialSetup = new InitialSetup(config, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "setup-code.txt"));
 
     // Secretos fuera del alcance de los demás usuarios del equipo (puestos, sesiones de streaming).
     SecureFile.RestrictToAdmins(StreamSessionService.SessionsFilePath);
     var programData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "OpenStreamMS");
-    SecureFile.RestrictToAdmins(Path.Combine(programData, "state"));
-    SecureFile.RestrictToAdmins(Path.Combine(programData, "state-index"));
+    Directory.CreateDirectory(programData);
+    SecureFile.EnsureAdminDirectory(Path.Combine(programData, "apollo-state"));
+    SecureFile.EnsureAdminDirectory(Path.Combine(programData, "apollo-state-index"));
     ServiceConfig.PublishApiPort(config.ApiPort);
     // "Una sesión por usuario" de Windows: si una caída la dejó a 0 en medio de una conexión, como estaba.
     SingleSessionPerUser.RestoreSaved();
@@ -164,7 +177,7 @@ static async Task RunService(string[] args)
     // Raíz del contenido = directorio del exe (para encontrar wwwroot correctamente)
     builder.Host.UseContentRoot(AppDomain.CurrentDomain.BaseDirectory);
     builder.Host.UseWindowsService(options => options.ServiceName = ServiceName);
-    builder.WebHost.UseUrls($"http://0.0.0.0:{config.ApiPort}");
+    builder.WebHost.ConfigureKestrel(options => options.ListenLocalhost(config.ApiPort));
 
     builder.Services.AddSingleton(config);
     builder.Services.AddSingleton<StreamSessionService>();
@@ -176,9 +189,7 @@ static async Task RunService(string[] args)
     builder.Services.AddSingleton<OpenStreamMS.Services.Metrics.SystemMetrics>();
     builder.Services.AddSingleton<OpenStreamMS.Services.Extensions.ExtensionManager>();
     builder.Services.AddSingleton(sp => new OpenStreamMS.Services.Updates.UpdateChecker(sp.GetRequiredService<ServiceConfig>()));
-    builder.Services.AddSingleton(sp => new OpenStreamMS.Services.Updates.UpdateInstaller(sp.GetRequiredService<OpenStreamMS.Services.Updates.UpdateChecker>()));
     builder.Services.AddHostedService<OpenStreamService>();
-    builder.Services.AddHostedService<OpenStreamMS.Services.OpenStream.ActiveStreamsMonitor>();
     builder.Services.AddHostedService<OpenStreamMS.Services.Gamepad.GamepadSessionIsolation>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<OpenStreamMS.Services.Seats.SeatManager>());
 
@@ -192,12 +203,23 @@ static async Task RunService(string[] args)
         {
             doc.Info.Title       = "OpenStreamMS API";
             doc.Info.Version     = "v1";
-            doc.Info.Description = "API REST para gestionar sesiones de streaming con Sunshine y RDP.";
+            doc.Info.Description = "API REST para gestionar sesiones de streaming con Apollo y RDP.";
             return Task.CompletedTask;
         });
     });
 
     var app = builder.Build();
+
+    // Keep the real loopback TCP peer; only normalize the explicitly configured proxy URL.
+    app.Use(async (ctx, next) =>
+    {
+        if (!managementPolicy.TryApply(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+        await next();
+    });
 
     // ── Cabeceras de seguridad y freno a peticiones de otros sitios ───────────
     app.Use(async (ctx, next) =>
@@ -233,16 +255,6 @@ static async Task RunService(string[] args)
 
         // Rutas públicas que no necesitan autenticación
         if (IsPublicPath(path)) { await next(); return; }
-
-        // Icono de bandeja de la consola: solo lo que muestra su menú, sin contraseña.
-        // "Viene de este PC" no basta: los puestos y las sesiones de streaming también son
-        // este PC, con otros usuarios. Se exige que el proceso esté en la sesión de la consola.
-        if (IsTrayRequest(ctx) && IsConsoleLocal(ctx))
-        {
-            ctx.Items[SessionEndpoints.TrayRequestItem] = true;   // la respuesta va sin credenciales de Sunshine
-            await next();
-            return;
-        }
 
         // App Steam de una sesión compuesta: la lanza su Sunshine, con el usuario de la sesión del
         // teclado. Solo abrir/cerrar Big Picture, y solo desde la sesión de Windows de esa compuesta.
@@ -346,7 +358,8 @@ static async Task RunService(string[] args)
         if (password.Length < 8)
             return Results.Redirect("/setup.html?error=short");
 
-        AuthService.SetCredentials(cfg, username, password);
+        if (!initialSetup.TryComplete(form["setupCode"].ToString(), username, password))
+            return Results.Redirect("/setup.html?error=code");
         Logger.Log($"[Auth] Credenciales configuradas para '{username}'.");
         return Results.Redirect("/login.html?setup=1");
     });
@@ -472,19 +485,6 @@ static bool IsPublicPath(string path) => path.StartsWith("/ext/", StringComparis
 
 // ── Llamadas locales ─────────────────────────────────────────────────────────
 
-/// <summary>Cabecera que pone el icono de bandeja. Una web no puede añadirla a una petición a otro sitio.</summary>
-static bool IsTrayRequest(HttpContext ctx)
-{
-    if (!ctx.Request.Headers.ContainsKey(TrayApp.LocalHeader)) return false;
-    var segments = (ctx.Request.Path.Value ?? "").Trim('/').ToLowerInvariant().Split('/');
-    // GET /api/sessions  ·  GET /api/sessions/pairings (aviso de emparejamiento)  ·  GET /api/seats
-    // POST /api/sessions/{id}/start|stop  ·  POST /api/seats/{id}/start|stop
-    return segments is ["api", "sessions"] or ["api", "sessions", "pairings"] or ["api", "seats"]
-        ? HttpMethods.IsGet(ctx.Request.Method)
-        : HttpMethods.IsPost(ctx.Request.Method) &&
-          segments is ["api", "sessions" or "seats", var id, "start" or "stop"] && Guid.TryParse(id, out _);
-}
-
 /// <summary>
 /// La petición la hace un proceso de la sesión de la consola física, hacia localhost (el
 /// nombre del Host descarta el DNS rebinding: una web que resuelva su dominio a 127.0.0.1).
@@ -547,8 +547,7 @@ static bool IsCrossSite(HttpRequest req)
 {
     var origin = req.Headers.Origin.ToString();
     if (!string.IsNullOrEmpty(origin) && origin != "null")
-        return !Uri.TryCreate(origin, UriKind.Absolute, out var o) ||
-               !string.Equals(o.Authority, req.Host.Value, StringComparison.OrdinalIgnoreCase);
+        return !ManagementRequestPolicy.IsSameOrigin(req, origin);
     if (origin == "null") return true;
     return req.Headers["Sec-Fetch-Site"].ToString() is "cross-site" or "same-site";
 }
@@ -588,19 +587,11 @@ static void Install(bool silent = false)
         throw new InvalidOperationException("Could not verify the registered OpenStreamMS service image.");
     RequireSc("description", ServiceName, ServiceDesc);
 
-    var apiPort = ServiceConfig.ReadApiPort();
-    AddApiFirewallRule(apiPort);
-    if (!silent) Console.WriteLine($"[Install] Firewall rule added for port {apiPort} (TCP).");
+    RemoveApiFirewallRule();
+    if (!silent) Console.WriteLine("[Install] Management API is local only.");
 
-    // Drivers de mando: ViGEmBus (mando virtual) y HidHide (aislamiento por sesión)
-    foreach (NefariusDriverManager driver in new NefariusDriverManager[] { new ViGEmBusManager(), new HidHideManager() })
-    {
-        driver.EnsureInstalled();
-        var st = driver.GetStatus();
-        Console.WriteLine(st.Installed
-            ? $"[Install] {driver.Name} installed ({st.InstalledVersion ?? "unknown version"}){(st.RebootRequired ? "; requires Windows reboot" : "")}."
-            : $"[Install] WARNING: could not install {driver.Name}; can be installed from the web dashboard.");
-    }
+    // Los drivers de mando son opcionales. Se instalan explícitamente desde el panel;
+    // registrar el servicio nunca instala software adicional ni descarga dependencias.
 
     // El asistente de instalación antiguo dejaba su propia entrada en "Aplicaciones": ahora solo
     // existe la del instalador (Inno Setup), que es el que desinstala.
@@ -652,29 +643,27 @@ static void Uninstall(bool silent = false)
 {
     RequireAdmin();
     if (!silent) Console.WriteLine("[Uninstall] Stopping service...");
-    RunSc("stop", ServiceName);
-    Thread.Sleep(2000);
+    DataPurge.ConfirmServiceStopped(requestStop: true);
     if (!silent) Console.WriteLine("[Uninstall] Deleting service...");
     RunSc("delete", ServiceName);
     if (!silent) Console.WriteLine("[Uninstall] Service deleted.");
 
     RemoveApiFirewallRule();
-    // Session rules ("OpenStreamMS - Sunshine <name> ..."): netsh doesn't support wildcards.
-    RunProcess("powershell.exe", "-NoProfile -NonInteractive -Command \"Get-NetFirewallRule -DisplayName 'OpenStreamMS - Sunshine *' " +
-                                 "-ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue\"");
+    StreamingFirewall.RemoveAll();
     if (!silent) Console.WriteLine("[Uninstall] API and session firewall rules removed.");
 
     // Without the service no one would maintain them: gamepads would stay hidden from other sessions
     OpenStreamMS.Services.Gamepad.GamepadSessionIsolation.ClearJails();
     OpenStreamMS.Services.Gamepad.SteamXboxFilter.RestoreSaved();
-    if (!silent) Console.WriteLine("[Uninstall] Per-session gamepad isolation removed from HidHide; Steam's steamxbox filter restored.");
+    if (!silent) Console.WriteLine("[Uninstall] Per-session gamepad isolation removed from HidHide; Steam filter restoration attempted.");
 
     // What seats change in the system while on, in case the service stopped without cleanup, and the shutdown right removed from Users group.
     OpenStreamMS.Services.Seats.UsbCapture.RestoreAll();
+    OpenStreamMS.Services.Seats.SeatDeviceAccess.RestoreAll();
     OpenStreamMS.Services.Seats.ConsoleLockGuard.Release();
     OpenStreamMS.Core.Helpers.ShutdownRight.Restore();
     OpenStreamMS.Core.Helpers.SingleSessionPerUser.RestoreSaved();
-    if (!silent) Console.WriteLine("[Uninstall] Seat keyboards/mice, console lock guard, shutdown right and single session per user restored.");
+    if (!silent) Console.WriteLine("[Uninstall] Attempted protected device and policy restoration; unresolved evidence is retained.");
 
     const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     using var key = Registry.LocalMachine.OpenSubKey(RunKey, writable: true);
@@ -701,13 +690,6 @@ static void RunProcess(string exe, string args)
 {
     using var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true })!;
     p.WaitForExit(120_000);
-}
-
-static void AddApiFirewallRule(int port)
-{
-    const string name = "OpenStreamMS - Web API";
-    RunNetsh($"advfirewall firewall delete rule name=\"{name}\"");
-    RunNetsh($"advfirewall firewall add rule name=\"{name}\" dir=in action=allow protocol=TCP localport={port} profile=any");
 }
 
 static void RemoveApiFirewallRule()
@@ -802,8 +784,8 @@ static void PrintHelp()
           OpenStreamMS.exe --install           Instalar y registrar el servicio de Windows
           OpenStreamMS.exe --uninstall         Detener y eliminar el servicio de Windows
           OpenStreamMS.exe --remove-deps       Desinstalar ViGEmBus y HidHide
-          OpenStreamMS.exe --purge-data        Borrar los datos fuera de la carpeta del programa
-                                               (ProgramData, usuarios osms-, perfiles de stream, temporales)
+          OpenStreamMS.exe --purge-data        Borrar datos externos con propiedad verificada
+                                               (ProgramData verificado y usuarios osms- vinculados)
           OpenStreamMS.exe --tray              Mostrar icono en la bandeja del sistema
           OpenStreamMS.exe --open              Abrir el panel en su ventana (y la bandeja)
           OpenStreamMS.exe --diagnostics [salida.zip] [--days N]
@@ -819,7 +801,7 @@ static void PrintHelp()
           http://localhost:<ApiPort>/scalar/v1 Documentación API interactiva
 
         Configuración (service.config.json):
-          SunshineExePath  — ruta a sunshine.exe (relativa o absoluta)
+          SunshineExePath  — campo heredado; ruta fija Apollo\sunshine.exe
           RdpBackground    — true para ocultar la ventana RDP (producción)
           ApiPort          — puerto del servidor web/API (defecto: 5000)
           AdminUsername    — usuario del panel web (se configura en el primer arranque)

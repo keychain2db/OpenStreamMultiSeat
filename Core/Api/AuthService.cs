@@ -228,15 +228,4 @@ public static class AuthService
         response.Cookies.Delete(CookieName);
     }
 
-    // ── Configuración ─────────────────────────────────────────────────────────
-
-    public static void SetCredentials(ServiceConfig config, string username, string password)
-    {
-        config.AdminUsername     = username;
-        config.AdminPasswordHash = HashPassword(password);
-        // Clave nueva: cualquier cookie emitida antes deja de valer.
-        config.AuthSecret        = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        config.Save();
-    }
-
 }

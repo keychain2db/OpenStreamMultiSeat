@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 
 namespace OpenStreamMS.Core.Helpers
@@ -65,6 +67,18 @@ namespace OpenStreamMS.Core.Helpers
         [DllImport("advapi32.dll", SetLastError = true)]
         static extern bool SetTokenInformation(IntPtr token, int infoClass, ref uint info, int length);
 
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass,
+                                               out TOKEN_STATISTICS info, uint length, out uint returnLength);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass,
+                                               IntPtr info, uint length, out uint returnLength);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass,
+                                               out uint info, uint length, out uint returnLength);
+
         const uint MAXIMUM_ALLOWED       = 0x02000000;
         const int  SecurityImpersonation = 2, TokenPrimary = 1, TokenSessionId = 12;
 
@@ -80,6 +94,16 @@ namespace OpenStreamMS.Core.Helpers
 
         [StructLayout(LayoutKind.Sequential)]
         struct LUID { public uint LowPart; public int HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct TOKEN_STATISTICS
+        {
+            public LUID TokenId, AuthenticationId;
+            public long ExpirationTime;
+            public int TokenType, ImpersonationLevel;
+            public uint DynamicCharged, DynamicAvailable, GroupCount, PrivilegeCount;
+            public LUID ModifiedId;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         struct LUID_AND_ATTRIBUTES { public LUID Luid; public uint Attributes; }
@@ -153,13 +177,24 @@ namespace OpenStreamMS.Core.Helpers
                                    uint waitTimeoutMs = 30_000,
                                    uint priorityClass = 0,
                                    bool asSystem = false,
-                                   bool visible = false)
+                                   bool visible = false,
+                                   SecurityIdentifier? expectedAccountSid = null,
+                                   ulong? expectedLogonId = null,
+                                   Action<SafeProcessHandle>? retainProcessHandle = null)
         {
+            if ((expectedAccountSid is not null) != expectedLogonId.HasValue ||
+                (asSystem && expectedAccountSid is not null))
+                throw new ArgumentException("A bound user launch requires both account SID and logon ID.");
             EnablePrivilege("SeTcbPrivilege");
             EnablePrivilege("SeAssignPrimaryTokenPrivilege");
             EnablePrivilege("SeIncreaseQuotaPrivilege");
 
-            IntPtr token = asSystem ? SystemTokenForSession(sessionId) : UserToken(sessionId);
+            using var tokenHandle = new SafeAccessTokenHandle(asSystem ? SystemTokenForSession(sessionId) : UserToken(sessionId));
+            IntPtr token = tokenHandle.DangerousGetHandle();
+            if (expectedAccountSid is not null &&
+                (!MatchesLogonId(GetTokenLogonId(tokenHandle, expectedAccountSid), expectedLogonId) ||
+                 !TokenBelongsToSession(tokenHandle, sessionId)))
+                throw new InvalidOperationException("The launch token does not belong to the expected Windows logon.");
 
             IntPtr envBlock     = IntPtr.Zero;
             bool   customBlock  = false;
@@ -215,17 +250,27 @@ namespace OpenStreamMS.Core.Helpers
                     throw new Exception($"CreateProcessAsUser falló para '{exe}': error {Marshal.GetLastWin32Error()}");
 
                 CloseHandle(pi.hThread);
-
-                if (waitForExit)
+                SafeProcessHandle? processHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true);
+                try
                 {
-                    var result = WaitForSingleObject(pi.hProcess, waitTimeoutMs);
-                    if (result == WAIT_TIMEOUT)
-                        Logger.Warning($"[ProcessInSession] WaitForSingleObject timeout ({waitTimeoutMs}ms) para '{exe}'");
-                    else if (GetExitCodeProcess(pi.hProcess, out uint code))
-                        ExitCode = code;
-                }
+                    if (waitForExit)
+                    {
+                        var result = WaitForSingleObject(pi.hProcess, waitTimeoutMs);
+                        if (result == WAIT_TIMEOUT)
+                            Logger.Warning($"[ProcessInSession] WaitForSingleObject timeout ({waitTimeoutMs}ms) para '{exe}'");
+                        else if (GetExitCodeProcess(pi.hProcess, out uint code))
+                            ExitCode = code;
+                    }
 
-                CloseHandle(pi.hProcess);
+                    // Transfer ownership only to an explicit caller. The creation handle
+                    // identifies the exact process, even after Windows recycles its PID.
+                    if (retainProcessHandle is not null)
+                    {
+                        retainProcessHandle(processHandle);
+                        processHandle = null;
+                    }
+                }
+                finally { processHandle?.Dispose(); }
                 return pi.dwProcessId;
             }
             finally
@@ -235,9 +280,109 @@ namespace OpenStreamMS.Core.Helpers
                     if (customBlock) Marshal.FreeHGlobal(envBlock);
                     else             DestroyEnvironmentBlock(envBlock);
                 }
-                CloseHandle(token);
             }
         }
+
+        internal static void RunAsSessionUser(uint sessionId, Action action)
+        {
+            EnablePrivilege("SeTcbPrivilege");
+            using var token = new SafeAccessTokenHandle(UserToken(sessionId));
+            WindowsIdentity.RunImpersonated(token, action);
+        }
+
+        // The exact token used for environment discovery and the callback must
+        // match the retained logon. Never perform user-directed filesystem work as SYSTEM.
+        internal static T RunAsBoundSessionUser<T>(RdpSessionCreator.RdpLogonBinding binding,
+                                                    Func<Dictionary<string, string>, T> action)
+        {
+            RdpSessionCreator.RequireBoundLogon(binding, binding.SessionId);
+            EnablePrivilege("SeTcbPrivilege");
+            using var token = new SafeAccessTokenHandle(UserToken(binding.SessionId));
+            if (!MatchesBoundToken(token, binding))
+                throw new InvalidOperationException("The profile operation token does not match the original logon.");
+            if (!CreateEnvironmentBlock(out IntPtr envBlock, token.DangerousGetHandle(), false))
+                throw new InvalidOperationException("Could not obtain the bound logon environment.");
+            Dictionary<string, string> env;
+            try { env = ParseEnvBlock(envBlock); }
+            finally { DestroyEnvironmentBlock(envBlock); }
+            return WindowsIdentity.RunImpersonated(token, () => action(env));
+        }
+
+        // The authentication LUID identifies the actual logon, not just the user or
+        // the reusable numeric WTS session ID. Read it from the same token as its SID.
+        internal static ulong? GetSessionLogonId(uint sessionId, SecurityIdentifier expected)
+        {
+            if (sessionId == 0) return null;
+            EnablePrivilege("SeTcbPrivilege");
+            if (!WTSQueryUserToken(sessionId, out IntPtr raw)) return null;
+            using var token = new SafeAccessTokenHandle(raw);
+            return GetTokenLogonId(token, expected);
+        }
+
+        // Read the SID and authentication ID from the token actually used for the operation.
+        internal static ulong? GetTokenLogonId(SafeAccessTokenHandle token, SecurityIdentifier expected)
+        {
+            try
+            {
+                using var identity = new WindowsIdentity(token.DangerousGetHandle());
+                if (identity.User is not { } sid || !sid.Equals(expected) ||
+                    !GetTokenInformation(token, 10 /* TokenStatistics */, out TOKEN_STATISTICS stats,
+                        (uint)Marshal.SizeOf<TOKEN_STATISTICS>(), out _)) return null;
+                return ((ulong)(uint)stats.AuthenticationId.HighPart << 32) | stats.AuthenticationId.LowPart;
+            }
+            catch (SystemException)
+            {
+                return null;
+            }
+        }
+
+        // Query the enabled logon SID on the same token whose account and LUID
+        // match the retained session binding. Never substitute an account SID.
+        internal static (uint High, uint Low) GetCaptureLogonSid(RdpSessionCreator.RdpLogonBinding binding)
+        {
+            RdpSessionCreator.RequireBoundLogon(binding, binding.SessionId);
+            EnablePrivilege("SeTcbPrivilege");
+            using var token = new SafeAccessTokenHandle(UserToken(binding.SessionId));
+            if (GetTokenLogonId(token, binding.AccountSid) != binding.LogonId ||
+                !GetTokenInformation(token, TokenSessionId, out uint session, sizeof(uint), out _) || session != binding.SessionId)
+                throw new InvalidOperationException("Capture token logon changed.");
+            const int TokenLogonSid = 28;
+            if (GetTokenInformation(token, TokenLogonSid, IntPtr.Zero, 0, out uint size) ||
+                Marshal.GetLastWin32Error() != 122 || size < (uint)(2 * IntPtr.Size + sizeof(uint)) || size > 65536)
+                throw new InvalidOperationException("Capture token logon SID is unavailable.");
+            IntPtr buffer = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                if (!GetTokenInformation(token, TokenLogonSid, buffer, size, out _) || Marshal.ReadInt32(buffer) != 1)
+                    throw new InvalidOperationException("Capture token has no unique logon SID.");
+                int offset = IntPtr.Size; // TOKEN_GROUPS.Groups alignment
+                IntPtr sid = Marshal.ReadIntPtr(buffer, offset);
+                uint attributes = unchecked((uint)Marshal.ReadInt32(buffer, offset + IntPtr.Size));
+                if (sid == IntPtr.Zero || (attributes & 0xC0000000u) != 0xC0000000u ||
+                    (attributes & 4) == 0 || (attributes & 0x10) != 0)
+                    throw new InvalidOperationException("Capture token logon SID is not enabled.");
+                var parts = new SecurityIdentifier(sid).Value.Split('-');
+                if (parts.Length != 6 || string.Join("-", parts, 0, 4) != "S-1-5-5" ||
+                    !uint.TryParse(parts[4], out uint high) || !uint.TryParse(parts[5], out uint low) || (high == 0 && low == 0))
+                    throw new InvalidOperationException("Capture token logon SID is invalid.");
+                RdpSessionCreator.RequireBoundLogon(binding, binding.SessionId);
+                return (high, low);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        internal static bool TokenBelongsToSession(SafeAccessTokenHandle token, uint sessionId) =>
+            GetTokenInformation(token, TokenSessionId, out uint actual, sizeof(uint), out _) && actual == sessionId;
+
+        internal static bool MatchesBoundToken(SafeAccessTokenHandle token, RdpSessionCreator.RdpLogonBinding binding) =>
+            binding.SessionId != 0 && binding.LogonId != 0 && TokenBelongsToSession(token, binding.SessionId) &&
+            GetTokenLogonId(token, binding.AccountSid) == binding.LogonId;
+
+        internal static bool HasSessionUserSid(uint sessionId, SecurityIdentifier expected, ulong? expectedLogonId = null) =>
+            MatchesLogonId(GetSessionLogonId(sessionId, expected), expectedLogonId);
+
+        internal static bool MatchesLogonId(ulong? actual, ulong? expected) =>
+            actual.HasValue && (!expected.HasValue || actual.Value == expected.Value);
 
         static IntPtr UserToken(uint sessionId) =>
             WTSQueryUserToken(sessionId, out IntPtr token)

@@ -1,6 +1,6 @@
 // Driver.h — RemoteIdd, driver IddCx de sesión remota (spike, no funcional solo).
 //
-// Se compila contra IddCx 1.4 (primera versión con IDD remotos) y UMDF 2.33, la base
+// Se compila contra IddCx 1.4 (primera versión con IDD remotos) y UMDF 2.31, la base
 // más baja posible: así no exige un Windows más nuevo del necesario.
 #pragma once
 
@@ -14,25 +14,29 @@
 #include <d3d11_2.h>
 #include <avrt.h>
 #include <wrl.h>
+#include <optional>
 
-#include "FramePublisher.h"
 #include "RemoteIddIoctl.h"
+#include "SessionBinding.h"
+#include "NamedCaptureWorker.h"
 
 namespace osms::ridd
 {
     class SwapChainProcessor;
+    struct DeviceState;
 
     // Contexto del dispositivo WDF. El adaptador se crea una sola vez (primer D0Entry).
     struct DeviceContext
     {
         IDDCX_ADAPTER  Adapter = nullptr;
+        DeviceState* State = nullptr;
     };
     WDF_DECLARE_CONTEXT_TYPE(DeviceContext);
 
     // Contexto del adaptador IddCx.
     struct AdapterContext
     {
-        IDDCX_ADAPTER  Adapter = nullptr;
+        DeviceState* State = nullptr;
     };
     WDF_DECLARE_CONTEXT_TYPE(AdapterContext);
 
@@ -41,21 +45,23 @@ namespace osms::ridd
     struct MonitorContext
     {
         IDDCX_MONITOR       Monitor = nullptr;
-        AdapterContext*     Owner = nullptr;
+        DeviceState*        Owner = nullptr;
+        UINT32              ConnectorIndex = 0;
         SwapChainProcessor* Processor = nullptr;
     };
     WDF_DECLARE_CONTEXT_TYPE(MonitorContext);
 
-    // Hilo que consume el swapchain asignado a un monitor y publica cada frame por
-    // el contrato de SharedFrame.h. Un hilo AVRT ("Distribution") por swapchain.
+    // Hilo AVRT por swapchain: consume las superficies de cada monitor.
+    // Solo el monitor primario exporta frames al consumidor de streaming.
     class SwapChainProcessor
     {
     public:
         SwapChainProcessor(IDDCX_SWAPCHAIN swapChain,
                            Microsoft::WRL::ComPtr<ID3D11Device> device,
                            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context,
-                           HANDLE newFrameEvent);
+                           HANDLE newFrameEvent, DeviceState& owner, UINT32 connectorIndex);
         ~SwapChainProcessor();
+        bool Started() const noexcept { return m_thread != nullptr; }
 
         SwapChainProcessor(const SwapChainProcessor&) = delete;
         SwapChainProcessor& operator=(const SwapChainProcessor&) = delete;
@@ -67,14 +73,15 @@ namespace osms::ridd
         void Run();
         Exit RunCore();
 
+        DeviceState& m_owner;
         IDDCX_SWAPCHAIN m_swapChain;
         Microsoft::WRL::ComPtr<ID3D11Device> m_device;
         HANDLE m_newFrameEvent = nullptr;   // lo señala IddCx cuando hay buffer nuevo
         HANDLE m_thread = nullptr;
         HANDLE m_terminate = nullptr;       // manual-reset, para parar el hilo
 
-        // Copia cada frame a la textura compartida y lo publica (SharedFrame.h).
-        FramePublisher m_publisher;
+        // Solo se construye para el monitor primario.
+        std::optional<NamedCaptureWorker> m_named;
     };
 
     // === Callbacks del framework / IddCx (implementados en Driver.cpp) ===
@@ -82,6 +89,7 @@ namespace osms::ridd
     EVT_WDF_DEVICE_D0_ENTRY             EvtDeviceD0Entry;
     EVT_IDD_CX_DEVICE_IO_CONTROL        EvtDeviceIoControl;
     EVT_WDF_OBJECT_CONTEXT_CLEANUP      EvtMonitorCleanup;
+    EVT_WDF_OBJECT_CONTEXT_DESTROY      EvtDeviceDestroy;
 
     EVT_IDD_CX_ADAPTER_INIT_FINISHED            EvtAdapterInitFinished;
     EVT_IDD_CX_ADAPTER_COMMIT_MODES             EvtAdapterCommitModes;

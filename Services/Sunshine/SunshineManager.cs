@@ -6,6 +6,8 @@ using System.Net.Http.Headers;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
 
 namespace OpenStreamMS.Services.Sunshine
 {
@@ -29,13 +31,9 @@ namespace OpenStreamMS.Services.Sunshine
         private readonly SunshineConfigurator.SunshineConfig _cfg;
         private readonly SunshineConfigurator.SunshineCredentials? _creds;
         private readonly Dictionary<string, string>? _envOverrides;
-        /// <summary>
-        /// Sunshine como SYSTEM dentro de la sesión del puesto (como hace sunshinesvc en la
-        /// consola). Lo exige capture = remoteidd: el driver publica en Global\ con DACL de
-        /// SYSTEM/LocalService/administradores y Sunshine duplica la textura desde el WUDFHost.
-        /// Sunshine lanza las apps con el usuario de su propia sesión (misc.cpp de sunshine-webrtc).
-        /// </summary>
-        private readonly bool _runAsSystem;
+        public const string PrivilegedCaptureUnavailable =
+            "RemoteIdd capture is disabled until the admitted Apollo capture path has been qualified on Windows.";
+
         private readonly string? _statePersistPath;
         private readonly string? _stateAliasPath;
         private FileSystemWatcher? _stateWatcher;
@@ -43,7 +41,90 @@ namespace OpenStreamMS.Services.Sunshine
         private DateTime _lastMirrorUtc = DateTime.MinValue;
         private readonly object _mirrorLock = new();
         private int  _sunshinePid = 0;
+        private readonly object _processLock = new();
+        private SafeProcessHandle? _processHandle;
+        private Process? _debugProcess;
+        private bool _retired;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(SafeProcessHandle handle, uint exitCode);
+
+        private bool WaitForOwnedProcessExit(uint milliseconds)
+        {
+            var handle = _processHandle ?? throw new InvalidOperationException("Missing Sunshine creation handle.");
+            return WaitForSingleObject(handle, milliseconds) switch
+            {
+                0 => true,
+                0x102 => false,
+                _ => throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()),
+            };
+        }
+
+        private void ReleaseOwnedProcess()
+        {
+            if (_debugProcess is not null) _debugProcess.Dispose();
+            else _processHandle?.Dispose();
+            _debugProcess = null;
+            _processHandle = null;
+            _sunshinePid = 0;
+        }
+
+        private void TerminateOwnedProcess()
+        {
+            if (WaitForOwnedProcessExit(0)) return;
+            if (!TerminateProcess(_processHandle!, 1))
+            {
+                var error = Marshal.GetLastWin32Error();
+                if (!WaitForOwnedProcessExit(0))
+                    throw new System.ComponentModel.Win32Exception(error);
+            }
+            if (!WaitForOwnedProcessExit(5000))
+                throw new TimeoutException("Sunshine did not exit after termination.");
+        }
+
+        private string? _certificatePin;
+        internal string? CertificatePin => _sunshinePid > 0 ? _certificatePin : null;
         private bool _configured  = false;
+        private uint _boundSessionId;
+        private SecurityIdentifier? _boundUserSid;
+        private ulong? _boundLogonId;
+        private RemoteIddAdmission? _captureAdmission;
+
+        // Qualification-build integration only: normal service startup still refuses RemoteIdd.
+        // The session owner, not the Apollo process manager, owns the grant lifetime.
+        internal void BindCaptureAdmission(RemoteIddAdmission admission)
+        {
+            lock (_processLock)
+            {
+                if (_captureAdmission is not null || _sunshinePid != 0 || _configured ||
+                    _boundSessionId == 0 || _boundUserSid is null || _boundLogonId is null ||
+                    !_cfg.ExternalDisplay || !string.Equals(_cfg.Capture, "remoteidd", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("An isolated RemoteIdd manager must be bound before launch.");
+                _captureAdmission = admission ?? throw new ArgumentNullException(nameof(admission));
+            }
+        }
+
+        internal static string RemoteIddLaunchArguments(string channel, RemoteIddAdmission.MonitorTarget target)
+        {
+            if (target.AdapterLuid == 0 || target.RenderAdapterLuid == 0 || target.ContainerId == Guid.Empty || channel.Length != 32 || channel.All(c => c == '0') ||
+                channel.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+                throw new ArgumentException("Invalid admitted RemoteIdd channel.");
+            return FormattableString.Invariant($" capture=remoteidd remoteidd_channel={channel} remoteidd_display_binding={target.AdapterLuid:x16}:{target.TargetId:x8}:{target.RenderAdapterLuid:x16}:{Convert.ToHexString(target.ContainerId.ToByteArray()).ToLowerInvariant()}");
+        }
+
+
+        internal void BindExpectedLogon(RdpSessionCreator.RdpLogonBinding binding)
+        {
+            if (_boundUserSid is not null)
+                throw new InvalidOperationException("Sunshine logon is already bound.");
+            _boundSessionId = binding.SessionId;
+            _boundUserSid = binding.AccountSid;
+            _boundLogonId = binding.LogonId;
+        }
         private DateTime _lastStartLocal = DateTime.MinValue;
 
         public SunshineManager(string sunshineExePath,
@@ -56,7 +137,8 @@ namespace OpenStreamMS.Services.Sunshine
                                bool runAsSystem = false,
                                Func<string, bool>? uniqueIdTaken = null)
         {
-            _runAsSystem           = runAsSystem;
+            if (runAsSystem)
+                throw new InvalidOperationException(PrivilegedCaptureUnavailable);
             _uniqueIdTaken         = uniqueIdTaken;
             _sunshineExe           = sunshineExePath;
             _vddEnabled            = vddEnabled;
@@ -76,27 +158,43 @@ namespace OpenStreamMS.Services.Sunshine
         private string ActiveStatePath =>
             Path.Combine(Path.GetDirectoryName(_sunshineExe)!, "config", "sunshine_state.json");
 
-        /// <summary>TVs Moonlight WebRTC emparejados (Sunshine con WebRTC los guarda junto a su conf).</summary>
-        private string ActiveTvClientsPath =>
-            Path.Combine(Path.GetDirectoryName(_sunshineExe)!, "config", TvClientsFileName);
-
-        private const string TvClientsFileName = "webrtc_tv_clients.json";
-
         /// <summary>
         /// Lanza sunshine.exe en la sesión RDP indicada si no está ya corriendo.
         /// Si VDD está habilitado, parchea apps.json antes del primer arranque.
         /// </summary>
         public SunshineRunResult EnsureRunning(uint sessionId)
         {
+            lock (_processLock) return EnsureRunningCore(sessionId);
+        }
+
+        private SunshineRunResult EnsureRunningCore(uint sessionId)
+        {
+            if (_retired)
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Sunshine manager has been retired.");
+            if (string.Equals(_cfg.Capture, "remoteidd", StringComparison.OrdinalIgnoreCase) && _captureAdmission is null)
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, PrivilegedCaptureUnavailable);
+            if (_captureAdmission is not null && !_captureAdmission.IsLive)
+            {
+                // Stop the owned streaming process, not the Windows desktop.
+                // If termination fails, retain the manager/handle for recovery.
+                Stop();
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "RemoteIdd capture admission expired; Windows session retained.");
+            }
+            if (_captureAdmission is not null && _captureAdmission.IsMonitorRetired())
+            {
+                // Do not revoke the desktop-owned grant: the native extended desktop remains owned by the session.
+                Stop();
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "RemoteIdd streaming monitor retired; Windows session and native displays retained.");
+            }
             // Camino caliente: el monitor pasa por aqui cada 5 s por sesion. Sin log:
             // antes escribia una linea por tick (~17k/dia) en disco y en el log de sesion.
-            if (_sunshinePid > 0 && IsProcessAlive(_sunshinePid))
+            if (_sunshinePid > 0 && !WaitForOwnedProcessExit(0))
                 return new SunshineRunResult(SunshineRunStatus.Running, _sunshinePid);
 
             if (_sunshinePid > 0)
             {
                 var deadPid = _sunshinePid;
-                _sunshinePid = 0;
+                ReleaseOwnedProcess();
 
                 var crash = SunshineCrashDetector.TryFindRecentFault(_sunshineExe, deadPid, _lastStartLocal);
                 var message = crash ??
@@ -113,32 +211,46 @@ namespace OpenStreamMS.Services.Sunshine
                 return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, message);
             }
 
+            // Bind filesystem access to the original user; a recycled WTS session ID is not
+            // enough to authorize delayed mirror or configuration callbacks.
+            try
+            {
+                RunAsSunshineUser(sessionId, () => { });
+                foreach (var path in GetStatePathCandidates())
+                    SecureFile.EnsureAdminDirectory(Path.GetDirectoryName(path)!);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[Sunshine] Could not verify the session identity: {ex.Message}");
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Could not verify Sunshine session identity.");
+            }
+
             if (!_configured)
             {
-                // Restaurar estado (incluye named_devices = dispositivos emparejados) ANTES
-                // de tocar credenciales, así --creds opera sobre el JSON con los pareos
-                // intactos y solo reescribe username/salt/password.
+                // El estado de emparejamiento es independiente de credentials_file.
                 RestoreStateBackup();
-                RestoreTvClientsBackup();
+
 
                 try
                 {
-                    SunshineConfigurator.WriteConfig(_sunshineExe, _cfg);
+                    RunAsSunshineUser(sessionId, () => SunshineConfigurator.WriteConfig(_sunshineExe, _cfg));
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"[Sunshine] No se pudo actualizar sunshine.conf: {ex.Message}");
+                    return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Could not configure Sunshine.");
                 }
 
                 if (_creds is not null)
                 {
                     try
                     {
-                        ProvisionCredentialsViaCli(sessionId, _sunshineExe, _creds);
+                        RunAsSunshineUser(sessionId, () => SunshineConfigurator.WriteCredentials(_sunshineExe, _creds));
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
-                        Logger.Warning($"[Sunshine] No se pudo provisionar credenciales: {ex.Message}");
+                        Logger.Warning("[Sunshine] No se pudo provisionar credenciales.");
+                        return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Could not provision Sunshine credentials.");
                     }
                 }
 
@@ -148,7 +260,7 @@ namespace OpenStreamMS.Services.Sunshine
                 {
                     try
                     {
-                        SunshineConfigurator.EnableVirtualDisplay(_sunshineExe);
+                        RunAsSunshineUser(sessionId, () => SunshineConfigurator.EnableVirtualDisplay(_sunshineExe));
                     }
                     catch (Exception ex)
                     {
@@ -158,7 +270,7 @@ namespace OpenStreamMS.Services.Sunshine
 
                 try
                 {
-                    SunshineConfigurator.ConfigureAppEnvironment(_sunshineExe, _envOverrides);
+                    RunAsSunshineUser(sessionId, () => SunshineConfigurator.ConfigureAppEnvironment(_sunshineExe, _envOverrides));
                 }
                 catch (Exception ex)
                 {
@@ -167,7 +279,7 @@ namespace OpenStreamMS.Services.Sunshine
 
                 try
                 {
-                    SunshineConfigurator.ConfigureSteamEntry(_sunshineExe);
+                    RunAsSunshineUser(sessionId, () => SunshineConfigurator.ConfigureSteamEntry(_sunshineExe));
                 }
                 catch (Exception ex)
                 {
@@ -176,7 +288,7 @@ namespace OpenStreamMS.Services.Sunshine
 
                 try
                 {
-                    SunshineConfigurator.ConfigurePowerEntries(_sunshineExe);
+                    RunAsSunshineUser(sessionId, () => SunshineConfigurator.ConfigurePowerEntries(_sunshineExe));
                 }
                 catch (Exception ex)
                 {
@@ -185,15 +297,30 @@ namespace OpenStreamMS.Services.Sunshine
 
                 try
                 {
-                    SunshineConfigurator.ConfigureExtensionApps(_sunshineExe,
-                        OpenStreamMS.Services.Extensions.ExtensionManager.Instance?.GetSunshineApps() ?? []);
+                    var apps = OpenStreamMS.Services.Extensions.ExtensionManager.Instance?.GetSunshineApps() ?? [];
+                    RunAsSunshineUser(sessionId, () => SunshineConfigurator.ConfigureExtensionApps(_sunshineExe, apps));
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"[Sunshine] No se pudieron configurar las apps de extensiones en apps.json: {ex.Message}");
+                    return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Could not reconcile Sunshine extension apps.");
                 }
 
                 _configured = true;
+            }
+
+            // Capturar la identidad local antes de abrir el puerto. No confiar en un
+            // certificado presentado por el primer proceso que responda en localhost.
+            try
+            {
+                _certificatePin = null;
+                var configDir = Path.Combine(Path.GetDirectoryName(_sunshineExe)!, "config");
+                RunAsSunshineUser(sessionId, () => _certificatePin = SunshineTlsIdentity.Prepare(configDir));
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[Sunshine] No se pudo preparar identidad TLS: {ex.Message}");
+                return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Could not prepare Sunshine TLS identity.");
             }
 
             // Pasar el .conf como argv[1] fuerza a Sunshine a no usar %APPDATA% como fuente
@@ -201,7 +328,8 @@ namespace OpenStreamMS.Services.Sunshine
             // rutas absolutas a la carpeta de la sesión, así la instancia queda totalmente
             // aislada y persistente entre reinicios del servicio.
             var configPath = Path.Combine(Path.GetDirectoryName(_sunshineExe)!, "config", "sunshine.conf");
-            var argQuoted  = $"\"{configPath}\"";
+            var argQuoted = $"\"{configPath}\" upnp=disabled origin_web_ui_allowed=pc restrict_new_clients=enabled" +
+                (_cfg.ExternalDisplay ? " external_display=enabled headless_mode=disabled" : "");
 
             // Marca el final del log ANTES de lanzar: la verificacion del encoder solo
             // mira las lineas del arranque nuevo (Sunshine sondea encoders nada mas
@@ -224,6 +352,48 @@ namespace OpenStreamMS.Services.Sunshine
             return result;
         }
 
+        private void RunAsSunshineUser(uint sessionId, Action action)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            void VerifyAndRun()
+            {
+                using var caller = WindowsIdentity.GetCurrent();
+                if (identity.IsSystem && !ProcessInSession.TokenBelongsToSession(caller.AccessToken, sessionId))
+                    throw new InvalidOperationException("Apollo impersonation token belongs to another session.");
+                var sid = caller.User ?? throw new InvalidOperationException("Missing session SID.");
+                var logon = ProcessInSession.GetTokenLogonId(caller.AccessToken, sid) ??
+                    throw new InvalidOperationException("Missing session logon identity.");
+                if (_boundUserSid is null)
+                {
+                    _boundSessionId = sessionId;
+                    _boundUserSid = sid;
+                    _boundLogonId = logon;
+                }
+                if (_boundSessionId != sessionId || !_boundUserSid.Equals(sid) || _boundLogonId != logon)
+                    throw new InvalidOperationException("Sunshine session identity changed.");
+                action();
+            }
+
+            if (identity.IsSystem)
+                ProcessInSession.RunAsSessionUser(sessionId, VerifyAndRun);
+            else
+                VerifyAndRun();
+        }
+
+        private T ReadAsBoundUser<T>(Func<T> read)
+        {
+            if (_boundUserSid is null) throw new InvalidOperationException("Sunshine session identity is not bound.");
+            T result = default!;
+            RunAsSunshineUser(_boundSessionId, () => { result = read(); });
+            return result;
+        }
+
+        private void WriteAsBoundUser(Action write)
+        {
+            if (_boundUserSid is null) throw new InvalidOperationException("Sunshine session identity is not bound.");
+            RunAsSunshineUser(_boundSessionId, write);
+        }
+
         private string SunshineLogPath =>
             Path.Combine(Path.GetDirectoryName(_sunshineExe)!, "config", "sunshine.log");
 
@@ -236,6 +406,7 @@ namespace OpenStreamMS.Services.Sunshine
         private readonly record struct LogMark(long Offset, byte[] Head);
 
         private const int LogHeadBytes = 256;
+        internal const int MaximumEncoderLogBytes = 1024 * 1024;
 
         // Sunshine 2026.9+ tarda ~16 s desde el arranque hasta sondear encoders (display
         // manager + enumeracion de pantallas); con 12 s el veredicto salia siempre Unknown.
@@ -245,9 +416,12 @@ namespace OpenStreamMS.Services.Sunshine
         {
             try
             {
-                if (!File.Exists(SunshineLogPath)) return new LogMark(0, []);
-                using var fs = new FileStream(SunshineLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                return new LogMark(fs.Length, ReadHead(fs, LogHeadBytes));
+                return ReadAsBoundUser(() =>
+                {
+                    if (!File.Exists(SunshineLogPath)) return new LogMark(0, []);
+                    using var fs = OpenEncoderLog(SunshineLogPath);
+                    return new LogMark(fs.Length, ReadHead(fs, LogHeadBytes));
+                });
             }
             catch { return new LogMark(0, []); }
         }
@@ -267,7 +441,23 @@ namespace OpenStreamMS.Services.Sunshine
         /// </summary>
         private SunshineRunResult StartSunshineProcess(uint sessionId, string argQuoted)
         {
-            Logger.Log($"[Sunshine] Lanzando en sesión {sessionId}: {_sunshineExe} {argQuoted}");
+            if (_captureAdmission is not null)
+            {
+                try
+                {
+                    if (sessionId != _boundSessionId || _boundUserSid is null || _boundLogonId is null)
+                        throw new InvalidOperationException("Apollo launch does not match the admitted logon.");
+                    var binding = new RdpSessionCreator.RdpLogonBinding(sessionId, _boundUserSid, _boundLogonId.Value);
+                    var capture = _captureAdmission.GetReadyCapture(binding);
+                    argQuoted += RemoteIddLaunchArguments(capture.Channel, capture.Target);
+                }
+                catch (Exception)
+                {
+                    return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, "Admitted RemoteIdd channel is unavailable.");
+                }
+            }
+            // Do not write runtime capture identifiers or other launch arguments to logs.
+            Logger.Log($"[Apollo] Lanzando en sesión {sessionId}: {_sunshineExe}");
             try
             {
                 _lastStartLocal = DateTime.Now;
@@ -278,11 +468,14 @@ namespace OpenStreamMS.Services.Sunshine
                     // Prioridad Normal: Sunshine ya eleva sus hilos de captura/encode por su
                     // cuenta; AboveNormal en todo el proceso coincidio con microsaltos.
                     _sunshinePid = new ProcessInSession().LaunchInSession(
-                        sessionId, _sunshineExe, argQuoted, _envOverrides, asSystem: _runAsSystem);
+                        sessionId, _sunshineExe, argQuoted, _envOverrides,
+                        expectedAccountSid: _boundUserSid, expectedLogonId: _boundLogonId,
+                        retainProcessHandle: handle => _processHandle = handle);
                 }
                 else
                 {
                     // Debug (no SYSTEM): WTSQueryUserToken no está disponible, lanzar directo
+                    RunAsSunshineUser(sessionId, () => { });
                     var psi = new ProcessStartInfo(_sunshineExe, argQuoted)
                     {
                         WorkingDirectory = Path.GetDirectoryName(_sunshineExe),
@@ -295,8 +488,12 @@ namespace OpenStreamMS.Services.Sunshine
                             psi.Environment[key] = value;
                     }
 
-                    var p = Process.Start(psi);
-                    _sunshinePid = p?.Id ?? 0;
+                    _debugProcess = Process.Start(psi);
+                    if (_debugProcess is not null)
+                    {
+                        _processHandle = _debugProcess.SafeHandle;
+                        _sunshinePid = _debugProcess.Id;
+                    }
                 }
 
                 if (_sunshinePid > 0)
@@ -311,7 +508,7 @@ namespace OpenStreamMS.Services.Sunshine
             catch (Exception ex)
             {
                 Logger.Error($"[Sunshine] Error al lanzar: {ex.Message}");
-                _sunshinePid = 0;
+                ReleaseOwnedProcess();
                 return new SunshineRunResult(SunshineRunStatus.LaunchFailed, 0, ex.Message);
             }
         }
@@ -342,8 +539,8 @@ namespace OpenStreamMS.Services.Sunshine
 
             Logger.Warning("[Sunshine] El sondeo cayó a encode SOFTWARE (libx264 → 4K diente de sierra). " +
                            "Relanzando una vez con la sesión ya desbloqueada para forzar GPU...");
-            try { if (_sunshinePid > 0) KillProcessTree(_sunshinePid); } catch { }
-            _sunshinePid = 0;
+            if (_sunshinePid > 0) TerminateOwnedProcess();
+            ReleaseOwnedProcess();
 
             var retryMark = CaptureLogMark();
             var retry = StartSunshineProcess(sessionId, argQuoted);
@@ -368,7 +565,9 @@ namespace OpenStreamMS.Services.Sunshine
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
-                string chunk = ReadLogFrom(SunshineLogPath, from);
+                string chunk;
+                try { chunk = ReadAsBoundUser(() => ReadLogFrom(SunshineLogPath, from)); }
+                catch { return EncoderVerdict.Unknown; }
                 if (chunk.Length > 0)
                 {
                     if (chunk.Contains("Creating encoder [h264_amf]") ||
@@ -390,53 +589,61 @@ namespace OpenStreamMS.Services.Sunshine
             try
             {
                 if (!File.Exists(path)) return "";
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var fs = OpenEncoderLog(path);
                 long offset = from.Offset;
                 if (offset > fs.Length ||
                     (offset > 0 && !ReadHead(fs, from.Head.Length).AsSpan().SequenceEqual(from.Head)))
                     offset = 0;   // log truncado/rotado: fichero nuevo
                 fs.Seek(offset, SeekOrigin.Begin);
-                using var sr = new StreamReader(fs);
-                return sr.ReadToEnd();
+                return ReadEncoderLogChunk(fs);
             }
             catch { return ""; }
         }
 
-        private static void KillProcessTree(int pid)
+        private static FileStream OpenEncoderLog(string path)
         {
-            try
-            {
-                using var p = Process.GetProcessById(pid);
-                p.Kill(entireProcessTree: true);
-                p.WaitForExit(5000);
-            }
-            catch { /* ya muerto o sin acceso */ }
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Encoder log must not be a reparse point.");
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
+
+        // A session user controls this log. Never scan an unbounded or growing file
+        // as SYSTEM, and do not interpret an oversized chunk as an encoder verdict.
+        internal static string ReadEncoderLogChunk(Stream stream)
+        {
+            long remaining = stream.Length - stream.Position;
+            if (remaining < 0 || remaining > MaximumEncoderLogBytes) return "";
+            var bytes = new byte[(int)remaining];
+            int read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            return Encoding.UTF8.GetString(bytes, 0, read);
         }
 
         public void Stop()
         {
-            if (_sunshinePid > 0 && IsProcessAlive(_sunshinePid))
-                RequestGracefulStateFlushAndExit(_sunshinePid);
-
-            // Volcado final del estado al backup antes de matar el proceso, por si Sunshine
-            // tenía cambios sin flushear que el watcher aún no había mirrored.
-            MirrorStateToBackup(force: true);
-            MirrorTvClientsToBackup();
-            StopStateMirror();
-
-            if (_sunshinePid <= 0) return;
-            try
+            lock (_processLock)
             {
-                using var process = Process.GetProcessById(_sunshinePid);
-                if (!process.HasExited)
+                // Fence queued watcher, timer and pairing callbacks before the
+                // instance can be replaced or its files reused by another manager.
+                // Lock order is process -> mirror; callbacks never take processLock.
+                lock (_mirrorLock)
                 {
-                    process.Kill();
+                    if (!_retired)
+                    {
+                        MirrorStateToBackup(force: true);
+                        _retired = true;
+                    }
+                }
+
+                StopStateMirror();
+
+                if (_sunshinePid > 0)
+                {
+                    TerminateOwnedProcess();
                     Logger.Log($"[Sunshine] Proceso {_sunshinePid} detenido");
                 }
+                ReleaseOwnedProcess();
+                _lastStartLocal = DateTime.MinValue;
             }
-            catch { /* ya terminó */ }
-            _sunshinePid = 0;
-            _lastStartLocal = DateTime.MinValue;
         }
 
         /// <summary>
@@ -446,240 +653,6 @@ namespace OpenStreamMS.Services.Sunshine
         public void FlushStateMirror()
         {
             MirrorStateToBackup(force: true);
-        }
-
-        private void RequestGracefulStateFlushAndExit(int pid)
-        {
-            if (_creds is null || _cfg.StreamPort <= 0)
-                return;
-
-            try
-            {
-                using var handler = new HttpClientHandler
-                {
-                    ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-                    AllowAutoRedirect = false,
-                };
-                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
-                using var req = new HttpRequestMessage(
-                    HttpMethod.Post,
-                    $"https://127.0.0.1:{_cfg.StreamPort + 1}/api/restart");
-
-                var basic = Convert.ToBase64String(
-                    Encoding.UTF8.GetBytes($"{_creds.Username}:{_creds.PlainPassword}"));
-                req.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
-
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                using var resp = http.Send(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-                Logger.Log($"[Sunshine] /api/restart solicitado antes de parar (HTTP {(int)resp.StatusCode}) para flushear state.");
-
-                if (WaitForProcessExit(pid, TimeSpan.FromSeconds(3)))
-                    Logger.Log($"[Sunshine] Proceso {pid} salió limpiamente tras flush de state.");
-                else
-                    Logger.Warning($"[Sunshine] El proceso {pid} no salió tras /api/restart; se usará kill como fallback.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[Sunshine] No se pudo solicitar flush limpio antes de parar: {ex.Message}");
-            }
-        }
-
-        private static bool WaitForProcessExit(int pid, TimeSpan timeout)
-        {
-            try
-            {
-                using var process = Process.GetProcessById(pid);
-                return process.WaitForExit(timeout);
-            }
-            catch
-            {
-                return true;
-            }
-        }
-
-        static bool IsProcessAlive(int pid)
-        {
-            try
-            {
-                using var p = Process.GetProcessById(pid);
-                return !p.HasExited;
-            }
-            catch { return false; }
-        }
-
-        /// <summary>
-        /// Provisiona usuario/contraseña del panel ejecutando <c>sunshine.exe "&lt;conf&gt;" --creds user pass</c>.
-        /// Sunshine escribe el archivo (en SU formato y en SU path resuelto) y termina; así garantizamos
-        /// que el state file que Sunshine leerá al arrancar de verdad contiene exactamente estas credenciales,
-        /// sin depender de que nuestra escritura JSON coincida con su parser.
-        /// <para>
-        /// Sunshine &gt;=2026.x al ejecutar <c>--creds</c> reescribe TODO el state file con solo
-        /// username/salt/password, eliminando <c>root.named_devices</c> (pareos Moonlight) y
-        /// <c>root.uniqueid</c>. Capturamos el subarbol <c>root</c> antes y lo restauramos despues,
-        /// para que los dispositivos emparejados sobrevivan a cada arranque de la sesion.
-        /// </para>
-        /// </summary>
-        /// <summary>
-        /// Entrecomilla un argumento con las reglas de CommandLineToArgvW (las barras solo se
-        /// doblan delante de una comilla), igual que hace ProcessStartInfo.ArgumentList.
-        /// </summary>
-        private static string QuoteArg(string arg)
-        {
-            if (arg.Length > 0 && arg.IndexOfAny([' ', '\t', '"']) < 0) return arg;
-            var sb = new StringBuilder("\"");
-            int backslashes = 0;
-            foreach (char c in arg)
-            {
-                if (c == '\\') { backslashes++; continue; }
-                sb.Append('\\', c == '"' ? backslashes * 2 + 1 : backslashes).Append(c);
-                backslashes = 0;
-            }
-            return sb.Append('\\', backslashes * 2).Append('"').ToString();
-        }
-
-        private static void ProvisionCredentialsViaCli(
-            uint sessionId, string sunshineExe, SunshineConfigurator.SunshineCredentials creds)
-        {
-            var configPath = Path.Combine(Path.GetDirectoryName(sunshineExe)!, "config", "sunshine.conf");
-            var stateFile  = Path.Combine(Path.GetDirectoryName(sunshineExe)!, "config", "sunshine_state.json");
-
-            JsonNode? preservedRoot = CaptureStateRoot(stateFile);
-
-            if (WindowsIdentity.GetCurrent().IsSystem)
-            {
-                // Como el usuario de la sesión, igual que Sunshine. Nunca como SYSTEM: el exe vive
-                // en la carpeta de la instancia, y un sunshine.exe o una DLL puestos ahí por otro
-                // ejecutarían código con todos los privilegios del equipo.
-                var launcher = new ProcessInSession();
-                int pid = launcher.LaunchInSession(sessionId, sunshineExe,
-                    $"{QuoteArg(configPath)} --creds {QuoteArg(creds.Username)} {QuoteArg(creds.PlainPassword)}",
-                    waitForExit: true, waitTimeoutMs: 15_000);
-                if (launcher.ExitCode is not { } code)
-                {
-                    try { KillProcessTree(pid); } catch { }
-                    throw new TimeoutException("sunshine.exe --creds no terminó en 15 s");
-                }
-                if (code != 0)
-                    throw new Exception($"sunshine.exe --creds devolvió exit code {code}");
-
-                RestoreStateRoot(stateFile, preservedRoot);
-                Logger.Log($"[Sunshine] Credenciales provisionadas vía --creds en la sesión {sessionId} (user={creds.Username})");
-                return;
-            }
-
-            // Debug (no SYSTEM): ya corre como un usuario normal.
-            var psi = new ProcessStartInfo
-            {
-                FileName               = sunshineExe,
-                WorkingDirectory       = Path.GetDirectoryName(sunshineExe),
-                UseShellExecute        = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError  = true,
-                CreateNoWindow         = true,
-            };
-            psi.ArgumentList.Add(configPath);
-            psi.ArgumentList.Add("--creds");
-            psi.ArgumentList.Add(creds.Username);
-            psi.ArgumentList.Add(creds.PlainPassword);
-
-            using var p = Process.Start(psi)
-                ?? throw new Exception("No se pudo lanzar sunshine.exe --creds");
-
-            string stdout = p.StandardOutput.ReadToEnd();
-            string stderr = p.StandardError.ReadToEnd();
-
-            if (!p.WaitForExit(15_000))
-            {
-                try { p.Kill(entireProcessTree: true); } catch { }
-                throw new TimeoutException("sunshine.exe --creds no terminó en 15 s");
-            }
-
-            if (!string.IsNullOrWhiteSpace(stdout))
-                Logger.Log($"[Sunshine] --creds stdout: {stdout.Trim()}");
-            if (!string.IsNullOrWhiteSpace(stderr))
-                Logger.Log($"[Sunshine] --creds stderr: {stderr.Trim()}");
-
-            if (p.ExitCode != 0)
-                throw new Exception($"sunshine.exe --creds devolvió exit code {p.ExitCode}");
-
-            RestoreStateRoot(stateFile, preservedRoot);
-
-            Logger.Log($"[Sunshine] Credenciales provisionadas vía --creds (user={creds.Username})");
-        }
-
-        /// <summary>
-        /// Lee <c>sunshine_state.json</c> y devuelve un clon del subarbol <c>root</c>
-        /// (uniqueid + named_devices). Null si no existe o no se puede parsear.
-        /// </summary>
-        private static JsonNode? CaptureStateRoot(string stateFile)
-        {
-            try
-            {
-                if (!File.Exists(stateFile)) return null;
-                if (JsonNode.Parse(File.ReadAllText(stateFile)) is not JsonObject root) return null;
-                return root["root"]?.DeepClone();
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        /// <summary>
-        /// Reinyecta el subarbol <c>root</c> capturado antes de <c>--creds</c> en el
-        /// state file que Sunshine acaba de reescribir. Si el snapshot es null no toca
-        /// nada (primer arranque sin pareos previos).
-        /// </summary>
-        private static void RestoreStateRoot(string stateFile, JsonNode? preservedRoot)
-        {
-            if (preservedRoot is null) return;
-
-            try
-            {
-                if (!File.Exists(stateFile))
-                {
-                    Logger.Warning("[Sunshine] sunshine_state.json no existe tras --creds; no se restaura root.");
-                    return;
-                }
-
-                if (JsonNode.Parse(File.ReadAllText(stateFile)) is not JsonObject state)
-                {
-                    Logger.Warning("[Sunshine] sunshine_state.json no es JSON valido tras --creds; no se restaura root.");
-                    return;
-                }
-
-                // Restauramos siempre que el snapshot capturado antes de --creds tenga
-                // dispositivos: --creds puede escribir root con named_devices ausente, ""
-                // (Boost.PropertyTree array vacío) o array vacío [], y en cualquiera de
-                // esos casos hay que reinyectar el snapshot para no perder pareos.
-                int preservedCount =
-                    (preservedRoot is JsonObject prevObj && prevObj["named_devices"] is JsonArray prevArr)
-                        ? prevArr.Count
-                        : 0;
-
-                int newCount =
-                    (state["root"] is JsonObject newRoot && newRoot["named_devices"] is JsonArray newArr)
-                        ? newArr.Count
-                        : 0;
-
-                // Si --creds dejó al menos los mismos devices que teníamos, respetar.
-                if (preservedCount == 0 || newCount >= preservedCount)
-                {
-                    Logger.Log($"[Sunshine] sunshine_state.json: root tras --creds OK (preserved={preservedCount}, new={newCount}); sin restaurar.");
-                    return;
-                }
-
-                state["root"] = preservedRoot.DeepClone();
-                File.WriteAllText(
-                    stateFile,
-                    state.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-
-                Logger.Log($"[Sunshine] sunshine_state.json: root restaurado tras --creds (named_devices={preservedCount}, eran={newCount}).");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[Sunshine] No se pudo restaurar root tras --creds: {ex.Message}");
-            }
         }
 
         /// <summary>
@@ -694,16 +667,16 @@ namespace OpenStreamMS.Services.Sunshine
             try
             {
                 var path = ActiveStatePath;
-                if (!File.Exists(path)) return;
-                if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject state ||
-                    state["root"] is not JsonObject root ||
+                var state = ReadAsBoundUser(() => File.Exists(path) ? JsonNode.Parse(ReadBoundedText(path)) as JsonObject : null);
+                if (state?["root"] is not JsonObject root ||
                     root["uniqueid"]?.GetValue<string>() is not { Length: > 0 } current ||
                     !_uniqueIdTaken(current))
                     return;
 
                 var fresh = Guid.NewGuid().ToString().ToUpperInvariant();
                 root["uniqueid"] = fresh;
-                File.WriteAllText(path, state.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                var text = state!.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+                WriteAsBoundUser(() => SecureFile.WriteAllText(path, text));
                 Logger.Warning($"[Sunshine] Another session was using the same uniqueid ({current}); this one changes to {fresh}. " +
                                "In Moonlight it will appear as a new host.");
                 MirrorStateToBackup(force: true);
@@ -749,8 +722,7 @@ namespace OpenStreamMS.Services.Sunshine
                 }
 
                 var activePath = ActiveStatePath;
-                Directory.CreateDirectory(Path.GetDirectoryName(activePath)!);
-                var active = ReadStateSnapshot(activePath);
+                var active = ReadAsBoundUser(() => ReadStateSnapshot(activePath));
 
                 // Compare useful state instead of file size: credentials and paired
                 // devices are what must survive restarts and accidental recreation.
@@ -760,7 +732,9 @@ namespace OpenStreamMS.Services.Sunshine
                     return;
                 }
 
-                File.Copy(backup.Path, activePath, overwrite: true);
+                // Read the already validated backup under the service identity, but never open
+                // a session-controlled destination for writing as SYSTEM.
+                WriteAsBoundUser(() => SecureFile.WriteAllText(activePath, backup.Text!));
                 Logger.Log($"[Sunshine] sunshine_state.json restaurado desde backup (devices={backup.NamedDeviceCount}, creds={backup.HasCredentials}): {backup.Path} -> {activePath}");
             }
             catch (Exception ex)
@@ -836,7 +810,7 @@ namespace OpenStreamMS.Services.Sunshine
         private static StateSnapshot ReadStateSnapshot(string path)
         {
             if (!File.Exists(path))
-                return new StateSnapshot(path, false, false, false, false, false, 0, 0, DateTime.MinValue);
+                return new StateSnapshot(path, false, false, false, false, false, 0, 0, DateTime.MinValue, null);
 
             var info = new FileInfo(path);
             var validJson = false;
@@ -844,10 +818,12 @@ namespace OpenStreamMS.Services.Sunshine
             var hasNamedDevicesKey = false;
             var hasNamedDevicesArray = false;
             var namedDeviceCount = 0;
+            string? text = null;
 
             try
             {
-                if (JsonNode.Parse(File.ReadAllText(path)) is JsonObject root)
+                text = ReadBoundedText(path);
+                if (JsonNode.Parse(text) is JsonObject root)
                 {
                     validJson = true;
                     hasCredentials =
@@ -884,7 +860,29 @@ namespace OpenStreamMS.Services.Sunshine
                 hasNamedDevicesArray,
                 namedDeviceCount,
                 info.Length,
-                info.LastWriteTimeUtc);
+                info.LastWriteTimeUtc,
+                text);
+        }
+
+        internal const int MaximumStateBytes = 8 * 1024 * 1024;
+
+        internal static string ReadBoundedText(string path)
+        {
+            if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Refusing to read a reparse point as Sunshine state.");
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > MaximumStateBytes) throw new IOException("Sunshine state exceeds the size limit.");
+            using var buffer = new MemoryStream();
+            byte[] chunk = new byte[8192];
+            int count;
+            while ((count = stream.Read(chunk, 0, chunk.Length)) != 0)
+            {
+                if (buffer.Length + count > MaximumStateBytes) throw new IOException("Sunshine state exceeds the size limit.");
+                buffer.Write(chunk, 0, count);
+            }
+            buffer.Position = 0;
+            using var reader = new StreamReader(buffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
         }
 
         private static bool HasJsonString(JsonObject obj, string key) =>
@@ -901,13 +899,14 @@ namespace OpenStreamMS.Services.Sunshine
             bool HasNamedDevicesArray,
             int NamedDeviceCount,
             long Length,
-            DateTime LastWriteUtc);
+            DateTime LastWriteUtc,
+            string? Text);
 
         /// <summary>
         /// Arranca un FileSystemWatcher sobre el <c>sunshine_state.json</c> activo: cada vez
         /// que Sunshine lo reescribe (p.ej. un pareo nuevo desde Moonlight) lo replicamos a
         /// la ubicación persistente. Hace un mirror inicial inmediato por si Sunshine ya
-        /// había escrito antes de armar el watcher (durante <c>--creds</c>).
+        /// había escrito antes de armar el watcher.
         /// </summary>
         private void StartStateMirror()
         {
@@ -918,20 +917,22 @@ namespace OpenStreamMS.Services.Sunshine
             {
                 var activePath = ActiveStatePath;
                 var dir = Path.GetDirectoryName(activePath)!;
-                Directory.CreateDirectory(dir);
-                foreach (var target in targets)
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-
                 StopStateMirror();
 
-                _stateWatcher = new FileSystemWatcher(dir, "sunshine_state.json")
+                WriteAsBoundUser(() =>
                 {
-                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime | NotifyFilters.FileName,
-                    EnableRaisingEvents = true,
-                };
-                _stateWatcher.Changed += OnStateChanged;
-                _stateWatcher.Created += OnStateChanged;
-                _stateWatcher.Renamed += OnStateChanged;
+                    // The watcher handle is opened as the user; do not flow the
+                    // impersonated execution context into asynchronous service callbacks.
+                    using var flow = System.Threading.ExecutionContext.SuppressFlow();
+                    _stateWatcher = new FileSystemWatcher(dir, "sunshine_state.json")
+                    {
+                        NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime | NotifyFilters.FileName,
+                    };
+                    _stateWatcher.Changed += OnStateChanged;
+                    _stateWatcher.Created += OnStateChanged;
+                    _stateWatcher.Renamed += OnStateChanged;
+                    _stateWatcher.EnableRaisingEvents = true;
+                });
 
                 MirrorStateToBackup(force: true);
 
@@ -983,82 +984,26 @@ namespace OpenStreamMS.Services.Sunshine
         /// </summary>
         private void MirrorStateToBackupIfStale()
         {
-            MirrorTvClientsToBackup();
-            var targets = GetStatePathCandidates().ToList();
-            if (targets.Count == 0) return;
-            try
+            lock (_mirrorLock)
             {
-                var activePath = ActiveStatePath;
-                if (!File.Exists(activePath)) return;
-
-                var activeUtc = File.GetLastWriteTimeUtc(activePath);
-                if (targets.Any(target =>
-                    !File.Exists(target) ||
-                    activeUtc > File.GetLastWriteTimeUtc(target)))
+                if (_retired) return;
+                var targets = GetStatePathCandidates().ToList();
+                if (targets.Count == 0) return;
+                try
                 {
-                    MirrorStateToBackup(force: true);
+                    var activePath = ActiveStatePath;
+                    var activeUtc = ReadAsBoundUser(() => File.Exists(activePath) ? File.GetLastWriteTimeUtc(activePath) : DateTime.MinValue);
+                    if (activeUtc == DateTime.MinValue) return;
+                    if (targets.Any(target =>
+                        !File.Exists(target) ||
+                        activeUtc > File.GetLastWriteTimeUtc(target)))
+                    {
+                        MirrorStateToBackup(force: true);
+                    }
                 }
-            }
-            catch { /* poll silencioso */ }
-        }
-
-        /// <summary>
-        /// Copia los TVs emparejados al lado del backup de <c>sunshine_state.json</c> cuando el
-        /// activo es más reciente, para que sobrevivan a la recreación del instance dir igual que
-        /// los clientes Moonlight.
-        /// </summary>
-        private void MirrorTvClientsToBackup()
-        {
-            var backups = GetTvClientsBackupPaths().ToList();
-            if (backups.Count == 0) return;
-            try
-            {
-                var active = ActiveTvClientsPath;
-                if (!File.Exists(active)) return;
-                var activeUtc = File.GetLastWriteTimeUtc(active);
-                foreach (var backup in backups)
-                {
-                    if (File.Exists(backup) && File.GetLastWriteTimeUtc(backup) >= activeUtc) continue;
-                    Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-                    File.Copy(active, backup, overwrite: true);
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[Sunshine] No se pudo copiar {TvClientsFileName} a backup: {ex.Message}");
+                catch { /* poll silencioso */ }
             }
         }
-
-        /// <summary>
-        /// Restaura los TVs emparejados desde el backup más reciente si falta el activo o es más antiguo.
-        /// </summary>
-        private void RestoreTvClientsBackup()
-        {
-            try
-            {
-                var backup = GetTvClientsBackupPaths()
-                    .Where(File.Exists)
-                    .OrderByDescending(File.GetLastWriteTimeUtc)
-                    .FirstOrDefault();
-                if (backup is null) return;
-
-                var active = ActiveTvClientsPath;
-                if (File.Exists(active) && File.GetLastWriteTimeUtc(active) >= File.GetLastWriteTimeUtc(backup))
-                    return;
-
-                Directory.CreateDirectory(Path.GetDirectoryName(active)!);
-                File.Copy(backup, active, overwrite: true);
-                Logger.Log($"[Sunshine] {TvClientsFileName} restaurado desde backup: {backup}");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[Sunshine] No se pudo restaurar {TvClientsFileName}: {ex.Message}");
-            }
-        }
-
-        private IEnumerable<string> GetTvClientsBackupPaths() =>
-            GetStatePathCandidates()
-                .Select(p => Path.Combine(Path.GetDirectoryName(p)!, TvClientsFileName));
 
         private void MirrorStateToBackup(bool force = false)
         {
@@ -1067,10 +1012,11 @@ namespace OpenStreamMS.Services.Sunshine
 
             lock (_mirrorLock)
             {
+                if (_retired) return;
                 try
                 {
                     var activePath = ActiveStatePath;
-                    var activeState = ReadStateSnapshot(activePath);
+                    var activeState = ReadAsBoundUser(() => ReadStateSnapshot(activePath));
                     if (!activeState.Exists) return;
 
                     if (!activeState.ValidJson)
@@ -1098,14 +1044,12 @@ namespace OpenStreamMS.Services.Sunshine
 
                     foreach (var target in targets)
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-
                         Exception? lastErr = null;
                         for (int attempt = 0; attempt < 3; attempt++)
                         {
                             try
                             {
-                                File.Copy(activePath, target, overwrite: true);
+                                SecureFile.WriteAllText(target, activeState.Text!);
                                 lastErr = null;
                                 break;
                             }

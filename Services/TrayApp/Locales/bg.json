@@ -19,9 +19,6 @@
   "state.Error": "Грешка",
   "pair.title": "Заявка за сдвояване",
   "pair.body": "{0} иска да се сдвои с „{1}“. Кликнете, за да въведете PIN.",
-  "pair.tvNamed": "Телевизорът {0}",
-  "pair.tvAt": "Телевизор на {0}",
   "pair.deviceAt": "Устройство на {0}",
-  "pair.tv": "Телевизор с Moonlight WebRTC",
   "pair.device": "Устройство Moonlight"
 }

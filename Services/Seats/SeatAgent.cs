@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using OpenStreamMS.Core.Helpers;
@@ -100,28 +101,15 @@ public static class SeatAgent
                 [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out ID3D11Device? dev, out ID3D11DeviceContext? ctx).CheckError();
 
             using var o1 = output.QueryInterface<IDXGIOutput1>();
-            // Como en Recapture: la duplicación es del escritorio del hilo, y con la sesión bloqueada
-            // (o en el UAC) el de entrada es Winlogon. Desde Default daba E_ACCESSDENIED al
-            // reiniciar un puesto con la sesión bloqueada (#101). Unos segundos de margen por si
-            // el escritorio está cambiando justo ahora.
-            IDXGIOutputDuplication? dupl = null;
-            for (int attempt = 0; dupl is null; attempt++)
+            IDXGIOutputDuplication dupl;
+            try
             {
-                string desktop = Injector.AttachThreadToInputDesktop();
-                try
-                {
-                    dupl = o1.DuplicateOutput(dev!);
-                    Logger.Log($"[SeatAgent] Captura en el escritorio '{desktop}'.");
-                }
-                catch (Exception ex)
-                {
-                    if (attempt >= 20)
-                    {
-                        Logger.Error($"[SeatAgent] DuplicateOutput falló en el escritorio '{desktop}': {ex.Message}");
-                        return 1;
-                    }
-                    Thread.Sleep(250);
-                }
+                dupl = o1.DuplicateOutput(dev!);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[SeatAgent] DuplicateOutput falló: {ex.Message}");
+                return 1;
             }
 
             // 3. Crear el anillo de 3 texturas D3D11 compartidas
@@ -129,132 +117,157 @@ public static class SeatAgent
             var sharedTextures = new ID3D11Texture2D[RingSize];
             var keyedMutexes = new IDXGIKeyedMutex[RingSize];
             var handles = new long[RingSize];
-
-            var texDesc = new Texture2DDescription
+            var handleOwners = new SafeFileHandle?[RingSize];
+            Thread? captureThread = null, cursorThread = null;
+            bool captureStarted = false, cursorStarted = false;
+            IDisposable? audioCapture = null;
+            try
             {
-                Width = (uint)ow,
-                Height = (uint)oh,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Default,
-                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
-                MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex
-            };
 
-            for (int i = 0; i < RingSize; i++)
-            {
-                sharedTextures[i] = dev!.CreateTexture2D(texDesc);
-                keyedMutexes[i] = sharedTextures[i].QueryInterface<IDXGIKeyedMutex>();
-                using var r1 = sharedTextures[i].QueryInterface<IDXGIResource1>();
-                IntPtr h = r1.CreateSharedHandle(null, unchecked((Vortice.DXGI.SharedResourceFlags)(int)0x80000001 /*GENERIC_ALL*/), null);
-                handles[i] = h.ToInt64();
-            }
-
-            Logger.Log($"[SeatAgent] Anillo de {RingSize} texturas compartidas creado ({ow}x{oh}).");
-
-            // 4. Anunciar las texturas al servicio
-            var initObj = new JsonObject
-            {
-                ["op"] = "textures",
-                ["pid"] = Environment.ProcessId,
-                ["width"] = ow,
-                ["height"] = oh,
-                ["luidLow"] = luid.LowPart,
-                ["luidHigh"] = luid.HighPart,
-                ["handles"] = new JsonArray(handles.Select(h => (JsonNode)h).ToArray())
-            };
-            channel.SendJson(initObj);
-
-            // 5. Iniciar audio loopback
-            using var audioCapture = audio ? StartAudio(channel) : null;
-
-            // 6. Iniciar hilo de captura de pantalla y cursor
-            var captureThread = new Thread(() => CaptureLoop(channel, dev!, ctx!, o1, dupl, sharedTextures, keyedMutexes))
-            {
-                IsBackground = true,
-                Name = "SeatAgent_Capture",
-                Priority = ThreadPriority.Highest,
-            };
-            captureThread.Start();
-            TryRaiseGpuPriority(dev!, "agente");
-
-            // 6b. Cursor por vía rápida (coordenadas de la salida capturada, como las de DDA)
-            int offX = od.DesktopCoordinates.Left, offY = od.DesktopCoordinates.Top;
-            new Thread(() => CursorPoller(channel, offX, offY))
-            {
-                IsBackground = true,
-                Name = "SeatAgent_Cursor",
-                Priority = ThreadPriority.Highest,
-            }.Start();
-
-            // 7. Bucle de inyección de entrada (hilo principal)
-            var injector = new Injector();
-            injector.EnsureInputDesktop();
-            Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            var injectLatency = new SeatLatency("lectura→inyección");
-            long nextInjectStats = Environment.TickCount64 + 10_000;
-
-            while (!_stopping)
-            {
-                var msg = channel.Receive();
-                if (msg is null) break; // Tubería cerrada
-
-                var (type, data) = msg.Value;
-                switch (type)
+                var texDesc = new Texture2DDescription
                 {
-                    case SeatMsg.Input:
-                        if (data.Length >= SeatInputEvent.Size)
-                        {
-                            var ev = MemoryMarshal.Read<SeatInputEvent>(data);
-                            if (Interlocked.Increment(ref _inputsReceived) <= 3)
-                                // Del teclado, nunca la tecla: podría ser la contraseña (#101).
-                                Logger.Log(ev.Kind == SeatInputEvent.Keyboard
-                                    ? $"[SeatAgent] Entrada recibida: teclado"
-                                    : $"[SeatAgent] Entrada recibida: tipo={ev.Kind} flags={ev.Flags:X} dx={ev.Dx} dy={ev.Dy} código={ev.Code:X}");
-                            injector.Inject(ev);
-                            injectLatency.AddSince(ev.Qpc);
-                            if (ev.Kind == SeatInputEvent.Mouse && (ev.Dx != 0 || ev.Dy != 0))
-                            {
-                                Interlocked.CompareExchange(ref _pendingMoveQpc, ev.Qpc, 0);
-                                _cursorKick.Set();
-                            }
-                            if (Environment.TickCount64 >= nextInjectStats)
-                            {
-                                nextInjectStats = Environment.TickCount64 + 10_000;
-                                if (injectLatency.Flush() is { Length: > 0 } st) Logger.Log($"[SeatAgent] 10 s:{st}");
-                            }
-                        }
-                        else Logger.Warning($"[SeatAgent] Mensaje de entrada de {data.Length} bytes (se esperaban {SeatInputEvent.Size}).");
-                        break;
+                    Width = (uint)ow,
+                    Height = (uint)oh,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+                    MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex
+                };
 
-                    case SeatMsg.Json:
-                        try
-                        {
-                            var json = SeatChannel.ParseJson(data);
-                            if (json["op"]?.GetValue<string>() == "stop")
-                            {
-                                _stopping = true;
-                            }
-                        }
-                        catch { }
-                        break;
+                for (int i = 0; i < RingSize; i++)
+                {
+                    sharedTextures[i] = dev!.CreateTexture2D(texDesc);
+                    keyedMutexes[i] = sharedTextures[i].QueryInterface<IDXGIKeyedMutex>();
+                    using var r1 = sharedTextures[i].QueryInterface<IDXGIResource1>();
+                    IntPtr h = r1.CreateSharedHandle(null, unchecked((Vortice.DXGI.SharedResourceFlags)(int)0x80000001 /* DXGI_SHARED_RESOURCE_READ | WRITE */), null);
+                    handleOwners[i] = new SafeFileHandle(h, ownsHandle: true);
+                    handles[i] = h.ToInt64();
                 }
-            }
 
-            _stopping = true;
-            try { dupl.Dispose(); } catch { }
-            for (int i = 0; i < RingSize; i++)
+                Logger.Log($"[SeatAgent] Anillo de {RingSize} texturas compartidas creado ({ow}x{oh}).");
+
+                // 4. Anunciar las texturas al servicio
+                var initObj = new JsonObject
+                {
+                    ["op"] = "textures",
+                    ["pid"] = Environment.ProcessId,
+                    ["width"] = ow,
+                    ["height"] = oh,
+                    ["luidLow"] = luid.LowPart,
+                    ["luidHigh"] = luid.HighPart,
+                    ["handles"] = new JsonArray(handles.Select(h => (JsonNode)h).ToArray())
+                };
+                channel.SendJson(initObj);
+
+                // 5. Iniciar audio loopback
+                audioCapture = audio ? StartAudio(channel) : null;
+
+                // 6. Iniciar hilo de captura de pantalla y cursor
+                captureThread = new Thread(() =>
+                {
+                    try { CaptureLoop(channel, dev!, ctx!, o1, dupl, sharedTextures, keyedMutexes); }
+                    catch (Exception ex) { Logger.Warning($"[SeatAgent] Capture stopped: {ex.Message}"); }
+                    finally { _stopping = true; try { channel.Dispose(); } catch { } }
+                })
+                {
+                    IsBackground = true,
+                    Name = "SeatAgent_Capture",
+                    Priority = ThreadPriority.Highest,
+                };
+                captureThread.Start();
+                captureStarted = true;
+                TryRaiseGpuPriority(dev!, "agente");
+
+                // 6b. Cursor por vía rápida (coordenadas de la salida capturada, como las de DDA)
+                int offX = od.DesktopCoordinates.Left, offY = od.DesktopCoordinates.Top;
+                cursorThread = new Thread(() => CursorPoller(channel, offX, offY))
+                {
+                    IsBackground = true,
+                    Name = "SeatAgent_Cursor",
+                    Priority = ThreadPriority.Highest,
+                };
+                cursorThread.Start();
+                cursorStarted = true;
+
+                // 7. Bucle de inyección de entrada (hilo principal)
+                var injector = new Injector();
+                injector.EnsureInputDesktop();
+                Thread.CurrentThread.Priority = ThreadPriority.Highest;
+                var injectLatency = new SeatLatency("lectura→inyección");
+                long nextInjectStats = Environment.TickCount64 + 10_000;
+
+                while (!_stopping)
+                {
+                    var msg = channel.Receive();
+                    if (msg is null) break; // Tubería cerrada
+
+                    var (type, data) = msg.Value;
+                    switch (type)
+                    {
+                        case SeatMsg.Input:
+                            if (data.Length >= SeatInputEvent.Size)
+                            {
+                                var ev = MemoryMarshal.Read<SeatInputEvent>(data);
+                                if (Interlocked.Increment(ref _inputsReceived) <= 3)
+                                    Logger.Log("[SeatAgent] Entrada recibida (sin datos de entrada).");
+                                injector.Inject(ev);
+                                injectLatency.AddSince(ev.Qpc);
+                                if (ev.Kind == SeatInputEvent.Mouse && (ev.Dx != 0 || ev.Dy != 0))
+                                {
+                                    Interlocked.CompareExchange(ref _pendingMoveQpc, ev.Qpc, 0);
+                                    _cursorKick.Set();
+                                }
+                                if (Environment.TickCount64 >= nextInjectStats)
+                                {
+                                    nextInjectStats = Environment.TickCount64 + 10_000;
+                                    if (injectLatency.Flush() is { Length: > 0 } st) Logger.Log($"[SeatAgent] 10 s:{st}");
+                                }
+                            }
+                            else Logger.Warning($"[SeatAgent] Mensaje de entrada de {data.Length} bytes (se esperaban {SeatInputEvent.Size}).");
+                            break;
+
+                        case SeatMsg.Json:
+                            try
+                            {
+                                var json = SeatChannel.ParseJson(data);
+                                if (json["op"]?.GetValue<string>() == "stop")
+                                {
+                                    _stopping = true;
+                                }
+                            }
+                            catch { }
+                            break;
+                    }
+                }
+
+                return 0;
+            }
+            finally
             {
-                try { keyedMutexes[i].Dispose(); } catch { }
-                try { sharedTextures[i].Dispose(); } catch { }
+                // Closing the channel unblocks pending writers before joining.
+                // The worker owns its current duplication, including replacements.
+                _stopping = true;
+                try { channel.Dispose(); } catch { }
+                _cursorKick.Set();
+                try { audioCapture?.Dispose(); } catch { }
+                if (captureStarted) captureThread!.Join();
+                else try { dupl.Dispose(); } catch { }
+                if (cursorStarted) cursorThread!.Join();
+                for (int i = 0; i < RingSize; i++)
+                {
+                    handleOwners[i]?.Dispose();
+                    try { keyedMutexes[i]?.Dispose(); } catch { }
+                    try { sharedTextures[i]?.Dispose(); } catch { }
+                }
+                try { ctx?.Dispose(); } catch { }
+                try { dev?.Dispose(); } catch { }
+                adapter.Dispose();
+                output.Dispose();
+                Logger.Log("[SeatAgent] Agente finalizado limpiamente.");
             }
-            try { ctx?.Dispose(); } catch { }
-            try { dev?.Dispose(); } catch { }
-
-            Logger.Log("[SeatAgent] Agente finalizado limpiamente.");
-            return 0;
         }
     }
 
@@ -277,133 +290,137 @@ public static class SeatAgent
         int sent = 0, ringBusy = 0;
         long nextStats = Environment.TickCount64 + 10_000;
 
-        while (!_stopping)
+        try
         {
-            if (Environment.TickCount64 >= nextStats)
+            while (!_stopping)
             {
-                nextStats += 10_000;
-                Logger.Log($"[SeatAgent] 10 s: enviados={sent} anillo_ocupado={ringBusy} entrada={_inputsReceived} " +
-                           $"inyección_fallida={Injector.Failures} último_error={Injector.LastError} {Injector.Diagnostics()}");
-            }
-            var res = dupl.AcquireNextFrame(100, out var info, out var dres);
-            if (res == Vortice.DXGI.ResultCode.WaitTimeout) continue;
-            if (res.Failure)
-            {
-                if (res == Vortice.DXGI.ResultCode.AccessLost)
+                if (Environment.TickCount64 >= nextStats)
                 {
-                    // Cambio de escritorio (pantalla de bloqueo, UAC, Ctrl+Alt+Supr) o de modo: la
-                    // captura se rehace en el escritorio activo. El escritorio seguro solo se puede
-                    // capturar como SYSTEM (puestos que piden contraseña); si no, se espera a que vuelva.
-                    try { dupl.Dispose(); } catch { }
-                    if (Recapture(dev, output) is not { } again) break;   // apagando
-                    dupl = again;
+                    nextStats += 10_000;
+                    Logger.Log($"[SeatAgent] 10 s: enviados={sent} anillo_ocupado={ringBusy} entrada={_inputsReceived} " +
+                               $"inyección_fallida={Injector.Failures} último_error={Injector.LastError} {Injector.Diagnostics()}");
                 }
-                continue;
-            }
-
-            try
-            {
-                // ── Cursor Position & Visibility ──
-                // DDA solo rellena PointerPosition cuando LastMouseUpdateTime != 0; en los demás
-                // fotogramas viene a cero y el cursor saltaría a la esquina.
-                bool curVisible = info.PointerPosition.Visible;
-                int curX = info.PointerPosition.Position.X;
-                int curY = info.PointerPosition.Position.Y;
-                if (info.LastMouseUpdateTime != 0)
+                var res = dupl.AcquireNextFrame(100, out var info, out var dres);
+                if (res == Vortice.DXGI.ResultCode.WaitTimeout) continue;
+                if (res.Failure)
                 {
-                    if (curVisible != _ddaVisible) { _ddaVisible = curVisible; _cursorKick.Set(); }
-                    // Sin GetCursorPos (escritorio seguro, sin permiso): la posición sale de DDA, como antes.
-                    if (!PollerHealthy &&
-                        (curX != lastPointerX || curY != lastPointerY || curVisible != lastPointerVisible))
+                    if (res == Vortice.DXGI.ResultCode.AccessLost)
                     {
-                        lastPointerX = curX;
-                        lastPointerY = curY;
-                        lastPointerVisible = curVisible;
-
-                        BinaryPrimitives.WriteInt32LittleEndian(posPayload[0..], curX);
-                        BinaryPrimitives.WriteInt32LittleEndian(posPayload[4..], curY);
-                        BinaryPrimitives.WriteInt32LittleEndian(posPayload[8..], curVisible ? 1 : 0);
-                        BinaryPrimitives.WriteInt64LittleEndian(posPayload[12..], 0);
-                        channel.Send(SeatMsg.CursorPos, posPayload);
+                        // Cambio de escritorio (pantalla de bloqueo, UAC, Ctrl+Alt+Supr) o de modo: la
+                        // captura se rehace en el escritorio activo. El escritorio seguro solo se puede
+                        // capturar como SYSTEM (puestos que piden contraseña); si no, se espera a que vuelva.
+                        try { dupl.Dispose(); } catch { }
+                        if (Recapture(dev, output) is not { } again) break;   // apagando
+                        dupl = again;
                     }
+                    continue;
                 }
 
-                // ── Cursor Shape ──
-                if (info.PointerShapeBufferSize > 0)
+                try
                 {
-                    if (shapeBuffer is null || shapeBuffer.Length < info.PointerShapeBufferSize)
-                        shapeBuffer = new byte[info.PointerShapeBufferSize];
-
-                    unsafe
+                    // ── Cursor Position & Visibility ──
+                    // DDA solo rellena PointerPosition cuando LastMouseUpdateTime != 0; en los demás
+                    // fotogramas viene a cero y el cursor saltaría a la esquina.
+                    bool curVisible = info.PointerPosition.Visible;
+                    int curX = info.PointerPosition.Position.X;
+                    int curY = info.PointerPosition.Position.Y;
+                    if (info.LastMouseUpdateTime != 0)
                     {
-                        fixed (byte* pBuf = shapeBuffer)
+                        if (curVisible != _ddaVisible) { _ddaVisible = curVisible; _cursorKick.Set(); }
+                        // Sin GetCursorPos (escritorio seguro, sin permiso): la posición sale de DDA, como antes.
+                        if (!PollerHealthy &&
+                            (curX != lastPointerX || curY != lastPointerY || curVisible != lastPointerVisible))
                         {
-                            var shapeRes = dupl.GetFramePointerShape(
-                                info.PointerShapeBufferSize,
-                                (IntPtr)pBuf,
-                                out uint reqSize,
-                                out var shapeInfo);
+                            lastPointerX = curX;
+                            lastPointerY = curY;
+                            lastPointerVisible = curVisible;
 
-                            if (shapeRes.Success)
+                            BinaryPrimitives.WriteInt32LittleEndian(posPayload[0..], curX);
+                            BinaryPrimitives.WriteInt32LittleEndian(posPayload[4..], curY);
+                            BinaryPrimitives.WriteInt32LittleEndian(posPayload[8..], curVisible ? 1 : 0);
+                            BinaryPrimitives.WriteInt64LittleEndian(posPayload[12..], 0);
+                            channel.Send(SeatMsg.CursorPos, posPayload);
+                        }
+                    }
+
+                    // ── Cursor Shape ──
+                    if (info.PointerShapeBufferSize > 0)
+                    {
+                        if (shapeBuffer is null || shapeBuffer.Length < info.PointerShapeBufferSize)
+                            shapeBuffer = new byte[info.PointerShapeBufferSize];
+
+                        unsafe
+                        {
+                            fixed (byte* pBuf = shapeBuffer)
                             {
-                                int shapeLen = (int)reqSize;
-                                byte[] shapePayload = new byte[24 + shapeLen];
-                                BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(0), shapeInfo.Type);
-                                BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(4), shapeInfo.Width);
-                                BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(8), shapeInfo.Height);
-                                BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(12), shapeInfo.Pitch);
-                                BinaryPrimitives.WriteInt32LittleEndian(shapePayload.AsSpan(16), shapeInfo.HotSpot.X);
-                                BinaryPrimitives.WriteInt32LittleEndian(shapePayload.AsSpan(20), shapeInfo.HotSpot.Y);
-                                shapeBuffer.AsSpan(0, shapeLen).CopyTo(shapePayload.AsSpan(24));
+                                var shapeRes = dupl.GetFramePointerShape(
+                                    info.PointerShapeBufferSize,
+                                    (IntPtr)pBuf,
+                                    out uint reqSize,
+                                    out var shapeInfo);
 
-                                channel.Send(SeatMsg.CursorShape, shapePayload);
+                                if (shapeRes.Success)
+                                {
+                                    int shapeLen = (int)reqSize;
+                                    byte[] shapePayload = new byte[24 + shapeLen];
+                                    BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(0), shapeInfo.Type);
+                                    BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(4), shapeInfo.Width);
+                                    BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(8), shapeInfo.Height);
+                                    BinaryPrimitives.WriteUInt32LittleEndian(shapePayload.AsSpan(12), shapeInfo.Pitch);
+                                    BinaryPrimitives.WriteInt32LittleEndian(shapePayload.AsSpan(16), shapeInfo.HotSpot.X);
+                                    BinaryPrimitives.WriteInt32LittleEndian(shapePayload.AsSpan(20), shapeInfo.HotSpot.Y);
+                                    shapeBuffer.AsSpan(0, shapeLen).CopyTo(shapePayload.AsSpan(24));
+
+                                    channel.Send(SeatMsg.CursorShape, shapePayload);
+                                }
                             }
                         }
                     }
-                }
 
-                // ── Desktop Video Frame ──
-                if (info.LastPresentTime != 0 && dres is not null)
-                {
-                    using var frameTex = dres.QueryInterface<ID3D11Texture2D>();
-                    var km = keyedMutexes[ringIdx];
-                    // Clave 0 = el presentador ya la consumió. Clave 1 = fotograma viejo que se saltó
-                    // porque llegó otro más nuevo: también se puede reescribir. Sin esta segunda vía
-                    // el anillo se atasca en esa textura y la imagen se congela.
-                    if (TryAcquire(km, 0, 10) || TryAcquire(km, 1, 0))
+                    // ── Desktop Video Frame ──
+                    if (info.LastPresentTime != 0 && dres is not null)
                     {
-                        try
+                        using var frameTex = dres.QueryInterface<ID3D11Texture2D>();
+                        var km = keyedMutexes[ringIdx];
+                        // Clave 0 = el presentador ya la consumió. Clave 1 = fotograma viejo que se saltó
+                        // porque llegó otro más nuevo: también se puede reescribir. Sin esta segunda vía
+                        // el anillo se atasca en esa textura y la imagen se congela.
+                        if (TryAcquire(km, 0, 10) || TryAcquire(km, 1, 0))
                         {
-                            ctx.CopyResource(sharedTextures[ringIdx], frameTex);
-                        }
-                        finally
-                        {
-                            km.ReleaseSync(1);
-                        }
-                        ctx.Flush();
+                            try
+                            {
+                                ctx.CopyResource(sharedTextures[ringIdx], frameTex);
+                            }
+                            finally
+                            {
+                                km.ReleaseSync(1);
+                            }
+                            ctx.Flush();
 
-                        // Cuándo compuso DWM ese fotograma (QPC): el presentador mide desde ahí.
-                        long qpc = info.LastPresentTime != 0 ? info.LastPresentTime : Stopwatch.GetTimestamp();
-                        BinaryPrimitives.WriteInt32LittleEndian(framePayload[0..], ringIdx);
-                        BinaryPrimitives.WriteInt64LittleEndian(framePayload[4..], qpc);
-                        channel.Send(SeatMsg.Frame, framePayload);
+                            // Cuándo compuso DWM ese fotograma (QPC): el presentador mide desde ahí.
+                            long qpc = info.LastPresentTime != 0 ? info.LastPresentTime : Stopwatch.GetTimestamp();
+                            BinaryPrimitives.WriteInt32LittleEndian(framePayload[0..], ringIdx);
+                            BinaryPrimitives.WriteInt64LittleEndian(framePayload[4..], qpc);
+                            channel.Send(SeatMsg.Frame, framePayload);
 
-                        ringIdx = (ringIdx + 1) % sharedTextures.Length;
-                        sent++;
+                            ringIdx = (ringIdx + 1) % sharedTextures.Length;
+                            sent++;
+                        }
+                        else ringBusy++;
                     }
-                    else ringBusy++;
                 }
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[SeatAgent] Error en AcquireNextFrame: {ex.Message}");
-            }
-            finally
-            {
-                dres?.Dispose();
-                dupl.ReleaseFrame();
+                catch (Exception ex)
+                {
+                    Logger.Warning($"[SeatAgent] Error en AcquireNextFrame: {ex.Message}");
+                }
+                finally
+                {
+                    dres?.Dispose();
+                    dupl.ReleaseFrame();
+                }
             }
         }
+        finally { dupl.Dispose(); }
     }
 
     /// <summary>

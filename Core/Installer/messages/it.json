@@ -2,7 +2,7 @@
   "GroupService": "Servizio:",
   "TaskStartService": "Avvia il servizio subito dopo l'installazione",
   "IconComment": "OpenStreamMS pannello di controllo",
-  "StatusInstallService": "Registrazione del servizio Windows e installazione dei driver (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Registrazione del servizio Windows...",
   "StatusRemoveRemoteIdd": "Rimozione del driver video precedente (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Installazione del driver del display della workstation (RemoteIdd)...",
   "StatusStartService": "Avvio del servizio...",

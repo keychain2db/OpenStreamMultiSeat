@@ -83,7 +83,7 @@ sea el teclado ni el ratón de la consola: se reinicia varias veces.
 
 ## Mandos físicos en sesiones de stream
 
-Una sesión de stream (Moonlight/WebRTC) también puede tener mandos físicos de este PC
+Una sesión de stream (Moonlight/Artemis) también puede tener mandos físicos de este PC
 (menú ⋯ de la sesión → **Mandos físicos**). Mientras está en marcha, el mando solo se ve en
 su sesión de Windows y el juego lo lee directamente por USB: sin pasar por el cliente, la red
 ni el mando virtual de Sunshine, así que con menos latencia. Útil con el receptor inalámbrico

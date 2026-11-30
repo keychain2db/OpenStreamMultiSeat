@@ -40,37 +40,54 @@ internal static class SteamIsolation
         return true;
     }
 
-    public static void PrepareSession(uint rdpSessionId, string username, Guid sessionId)
+    public static void PrepareSession(RdpSessionCreator.RdpLogonBinding binding, string username, Guid sessionId)
     {
-        if (!File.Exists(Launcher) || SteamExe() is not { } steamExe) return;
+        if (!File.Exists(Launcher)) return;
         try
         {
-            RegisterProtocol(username);
+            var ownedSid = IsolatedUserManager.RequireOwnedAccount(username);
+            if (!ownedSid.Equals(binding.AccountSid))
+                throw new InvalidOperationException("The Steam profile belongs to another logon.");
+            // COM and user-controlled shortcut paths must never execute in the service.
+            // Launch the same installed executable with the actual verified user token.
+            var exe = Path.Combine(AppContext.BaseDirectory, "OpenStreamMS.exe");
+            var process = new ProcessInSession();
+            process.LaunchInSession(binding.SessionId, exe, "--prepare-steam-profile", waitForExit: true,
+                waitTimeoutMs: 15000, expectedAccountSid: binding.AccountSid, expectedLogonId: binding.LogonId);
+            if (process.ExitCode != 0)
+                Logger.Warning("[SteamIsolation] User-profile helper failed or did not complete.", sessionId);
+        }
+        catch (Exception ex) { Logger.Warning($"[SteamIsolation] User-profile helper failed: {ex.Message}", sessionId); }
+    }
 
-            var env = new ProcessInSession().GetSessionEnvVars(rdpSessionId);
+    // Invoked only in the user process. No privileged service API is used here.
+    internal static int PrepareCurrentUserProfile()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        if (identity.IsSystem || process.SessionId == 0 || identity.User is not { } sid) return 1;
+        if (!File.Exists(Launcher) || SteamExe() is not { } steamExe) return 0;
+        try
+        {
+            RegisterProtocol(sid.Value);
             var places = new List<string>();
-            if (env.TryGetValue("USERPROFILE", out var profile) && profile.Length > 0)
+            if (Environment.GetEnvironmentVariable("USERPROFILE") is { } profile && Path.IsPathFullyQualified(profile))
                 places.Add(Path.Combine(profile, "Desktop"));
-            if (env.TryGetValue("APPDATA", out var appData) && appData.Length > 0)
+            if (Environment.GetEnvironmentVariable("APPDATA") is { } appData && Path.IsPathFullyQualified(appData))
                 places.Add(Path.Combine(appData, @"Microsoft\Windows\Start Menu\Programs"));
-
             foreach (var dir in places)
             {
                 Directory.CreateDirectory(dir);
                 CreateShortcut(Path.Combine(dir, ShortcutName), steamExe);
             }
-            Logger.Log($"[SteamIsolation] Steam preparado para '{username}': steam:// y {places.Count} acceso(s) directo(s) por osms-steam.exe.", sessionId);
+            return 0;
         }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[SteamIsolation] No se pudo preparar Steam para '{username}': {ex.Message}", sessionId);
-        }
+        catch { return 1; }
     }
 
     /// <summary>steam:// del usuario (HKU\&lt;SID&gt;; su hive está cargado mientras tiene sesión).</summary>
-    private static void RegisterProtocol(string username)
+    private static void RegisterProtocol(string sid)
     {
-        var sid = new NTAccount(username).Translate(typeof(SecurityIdentifier)).Value;
         using var hive = Registry.Users.OpenSubKey(sid, writable: true)
             ?? throw new InvalidOperationException("el registro del usuario no está cargado");
         using (var k = hive.CreateSubKey(@"Software\Classes\steam"))

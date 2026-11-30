@@ -19,9 +19,6 @@
   "state.Error": "오류",
   "pair.title": "페어링 요청",
   "pair.body": "{0}는 '{1}'와 페어링을 원합니다. PIN를 입력하려면 클릭하세요.",
-  "pair.tvNamed": "TV {0}",
-  "pair.tvAt": "{0}의 TV",
   "pair.deviceAt": "{0}의 장치",
-  "pair.tv": "Moonlight WebRTC가 탑재된 TV",
   "pair.device": "Moonlight 장치"
 }

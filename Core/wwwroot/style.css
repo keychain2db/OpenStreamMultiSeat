@@ -677,11 +677,8 @@ main {
 .about-update[data-state="busy"]  .about-update-dot { animation: update-pulse 1s ease-in-out infinite alternate; }
 .about-update[data-state="new"] { border-color: rgba(var(--c-accent),.55); }
 .about-update-msg   { font-size: .86rem; font-weight: 600; }
-.about-update-extra { font-size: .76rem; color: var(--muted); margin-top: .1rem; }
+.about-update-extra { font-size: .76rem; color: var(--muted); margin-top: .1rem; overflow-wrap: anywhere; }
 .about-update-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
-.about-update-extra { overflow-wrap: anywhere; }
-.about-update-bar { height: 5px; margin-top: .45rem; border-radius: 99px; background: var(--border); overflow: hidden; }
-.about-update-bar span { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width .3s var(--ease); }
 .about-update-auto { flex-basis: 100%; font-size: .76rem; }
 @keyframes update-pulse { from { opacity: .35; } to { opacity: 1; } }
 
@@ -1192,7 +1189,8 @@ section#view-sessions, section#view-seats { animation: viewIn .35s var(--ease); 
 .chip b { color: var(--text); font-weight: 600; }
 .chip .ui-icon { width: 13px; height: 13px; }
 .chip-moonlight .ui-icon { color: var(--accent-soft); }
-.chip-webrtc .ui-icon    { color: var(--accent-2); }
+.chip-protocol-pending { border-style: dashed; white-space: normal; }
+.chip-protocol-pending b { overflow-wrap: anywhere; }
 .chip-seat .ui-icon      { color: var(--amber); }
 .chip-seat.active { color: var(--text); border-color: rgba(var(--c-amber),.4); background: rgba(var(--c-amber),.08); }
 /* Mosaico: mapa 2×2 con la parte de la sesión resaltada. */
@@ -2141,6 +2139,8 @@ section#view-sessions, section#view-seats { animation: viewIn .35s var(--ease); 
 .spark path { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 .spark-cpu path { stroke: var(--accent-soft); }
 .spark-gpu path { stroke: var(--cyan-soft); }
+.spark-cpu circle { fill: var(--accent-soft); }
+.spark-gpu circle { fill: var(--cyan-soft); }
 @media (max-width: 1180px) { .res-item .spark, .res-ram { display: none; } }
 @media (max-width: 980px) { .res-strip { display: none; } }
 

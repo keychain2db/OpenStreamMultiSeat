@@ -4,6 +4,10 @@
     "Domain": ".",
     "Password": ""
   },
-  "SunshineExePath": "Sunshine\\sunshine.exe",
-  "RdpBackground": false
+  "SunshineExePath": "Apollo\\sunshine.exe",
+  "RdpBackground": false,
+  "EnableExtensions": false,
+  "StreamingLocalAddresses": [],
+  "StreamingRemoteAddresses": [],
+  "ManagementHttpsAuthority": ""
 }

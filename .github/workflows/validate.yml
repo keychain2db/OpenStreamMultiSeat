@@ -1,0 +1,114 @@
+name: Validate source
+
+# Source/test validation only. No installer, driver installation, signing or release.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  managed:
+    name: Windows managed tests (qualification=${{ matrix.qualification }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        qualification: ['false', 'true']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and test
+        run: >-
+          dotnet test tests/OpenStreamMS.Tests/OpenStreamMS.Tests.csproj
+          --configuration Release -p:RemoteIddQualification=${{ matrix.qualification }}
+          --logger 'console;verbosity=normal' --logger 'trx;LogFileName=managed.trx'
+          --results-directory '${{ runner.temp }}/osms-managed-results'
+      - name: Retain managed test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-tests-qualification-${{ matrix.qualification }}
+          path: '${{ runner.temp }}/osms-managed-results/managed.trx'
+          if-no-files-found: error
+          retention-days: 14
+
+  qualification-staging:
+    name: Windows non-privileged qualification staging
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse driver scripts and test staging with inert files
+        shell: powershell
+        run: ./tests/qualification-staging.ps1
+
+  portable-native-windows:
+    name: Windows standalone native contracts
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure portable contracts (no WDK)
+        run: cmake -S Native/RemoteIdd/test -B "${{ runner.temp }}/remoteidd-contracts" -A x64
+      - name: Build portable contracts
+        run: cmake --build "${{ runner.temp }}/remoteidd-contracts" --config Release
+      - name: Verify portable contract inventory
+        shell: pwsh
+        run: |
+          $inventory = ctest --test-dir "${{ runner.temp }}/remoteidd-contracts" -C Release --show-only=json-v1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $inventory | node tests/verify-osms-test-inventory.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run portable contracts
+        run: ctest --test-dir "${{ runner.temp }}/remoteidd-contracts" -C Release --output-on-failure --no-tests=error
+
+  native-windows:
+    name: Windows native build (dual=${{ matrix.dual }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        dual: ['0', '1']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile unsigned driver and provider; run non-GPU tests
+        shell: cmd
+        env:
+          RIDD_SKIP_GPU_TESTS: '1'
+          RIDD_DUAL_MONITOR: ${{ matrix.dual }}
+        run: call Native\RemoteIdd\build.cmd "%RUNNER_TEMP%\remoteidd-unsigned"
+
+  portable:
+    name: Portable source tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Localization preservation tests compare against a historical upstream commit.
+          fetch-depth: 0
+      - name: Dashboard and installer tests
+        run: node --test tests/*.test.cjs
+  portable-native:
+    name: Portable native contracts (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check native runner failure handling
+        run: bash tests/test-native-runner.sh
+      - name: Check paired runner orchestration
+        run: bash tests/test-paired-native-runner.sh
+      - name: Native contract tests with sanitizers
+        shell: bash
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: bash tests/run-native-contracts.sh

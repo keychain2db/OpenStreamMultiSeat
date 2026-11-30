@@ -2,7 +2,7 @@
   "GroupService": "서비스:",
   "TaskStartService": "설치 후 바로 서비스 시작",
   "IconComment": "OpenStreamMS 제어판",
-  "StatusInstallService": "Windows 서비스 등록 및 드라이버(ViGEmBus, HidHide) 설치 중...",
+  "StatusInstallService": "Windows 서비스 등록 중...",
   "StatusRemoveRemoteIdd": "이전 디스플레이 드라이버(RemoteIdd) 제거 중...",
   "StatusInstallRemoteIdd": "워크스테이션 디스플레이 드라이버(RemoteIdd) 설치 중...",
   "StatusStartService": "서비스를 시작하는 중...",

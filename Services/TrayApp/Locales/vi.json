@@ -19,9 +19,6 @@
   "state.Error": "Lỗi",
   "pair.title": "Yêu cầu ghép nối",
   "pair.body": "{0} muốn ghép nối với '{1}'. Bấm để nhập PIN.",
-  "pair.tvNamed": "TV {0}",
-  "pair.tvAt": "Một chiếc TV tại {0}",
   "pair.deviceAt": "Một thiết bị tại {0}",
-  "pair.tv": "TV có Moonlight WebRTC",
   "pair.device": "Một thiết bị Moonlight\nDịch vụ"
 }

@@ -6,12 +6,17 @@
 // la propia ventana del HUD).
 
 const POLL_MS = 2000;
+const POLL_DEADLINE_MS = 8000;
 let pollTimer = null;
+let pollRequest = null;
+let localized = false;
 let open = true;
+let lastPcHtml = null;
+let lastSessionHtml = null;
 
 const byId = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const pct = v => (v === null || v === undefined) ? null : Math.max(0, Math.min(100, v));
+const pct = v => Number.isFinite(v) && v >= 0 && v <= 100 ? v : null;
 const fmt = v => v === null ? '—' : `${Math.round(v)}%`;
 
 function setBackdrop(version) {
@@ -32,16 +37,27 @@ function deviceLabel(d) {
   return d.label || t('hud.kind.' + d.kind);
 }
 
-function render(data) {
-  window.Theme?.preview(data.theme, { accent: data.accent, light: data.lightTheme });
-
-  const pc = data.pc;
-  const memPct = pc.memTotalGb > 0 ? pc.memUsedGb / pc.memTotalGb * 100 : null;
-  byId('hud-pc').innerHTML =
+function renderSystemMeters(pc) {
+  // Como en el panel, 0/0 indica que todavía no hay una muestra de memoria.
+  const validMemory = Number.isFinite(pc.memUsedGb) && Number.isFinite(pc.memTotalGb) &&
+    pc.memTotalGb > 0 && pc.memUsedGb >= 0 && pc.memUsedGb <= pc.memTotalGb;
+  const memPct = validMemory ? pc.memUsedGb / pc.memTotalGb * 100 : null;
+  const pcHtml =
     meter(t('hud.cpu'), pc.cpu) +
     meter(t('hud.gpu'), pc.gpu) +
     meter(t('hud.encode'), pc.gpuEncode) +
-    meter(t('hud.memory'), memPct, esc(t('hud.memValue', { used: pc.memUsedGb.toFixed(1), total: pc.memTotalGb.toFixed(0) })));
+    meter(t('hud.memory'), memPct, validMemory
+      ? esc(t('hud.memValue', { used: pc.memUsedGb.toFixed(1), total: pc.memTotalGb.toFixed(0) })) : undefined);
+  // No reconstruir los medidores si las lecturas y los textos no cambiaron.
+  if (lastPcHtml !== pcHtml) {
+    byId('hud-pc').innerHTML = pcHtml;
+    lastPcHtml = pcHtml;
+  }
+}
+
+function render(data) {
+  window.Theme?.preview(data.theme, { accent: data.accent, light: data.lightTheme });
+  renderSystemMeters(data.pc);
 
   const mine = data.sessions.find(s => s.isMine);
   byId('hud-me').innerHTML = mine
@@ -56,9 +72,8 @@ function render(data) {
   byId('hud-restart-note').hidden = !note;
 
   // Al redibujar la lista solo se recoloca el foco si estaba en ella (no en los botones).
-  const inList = byId('hud-list').contains(document.activeElement) || document.activeElement === document.body;
-  const focused = document.activeElement?.dataset?.id;
-  byId('hud-list').innerHTML = data.sessions.map(s => `
+  const list = byId('hud-list');
+  const sessionHtml = data.sessions.map(s => `
     <article class="hud-sess hud-nav${s.isMine ? ' hud-mine' : ''}" tabindex="0" data-id="${esc(s.id)}">
       <div class="hud-sess-name">${esc(s.name)}
         ${s.isMine ? `<span class="hud-chip hud-me-chip">${esc(t('hud.this'))}</span>` : ''}
@@ -78,30 +93,72 @@ function render(data) {
       </ul>
     </article>`).join('');
 
-  if (!inList) return;
-  const again = focused && byId('hud-list').querySelector(`[data-id="${CSS.escape(focused)}"]`);
-  (again || byId('hud-list').querySelector('.hud-sess.hud-mine') || byId('hud-list').querySelector('.hud-sess'))?.focus({ preventScroll: false });
+  const changed = lastSessionHtml !== sessionHtml;
+  const inList = list.contains(document.activeElement);
+  const onBody = document.activeElement === document.body;
+  const focused = document.activeElement?.dataset?.id;
+  // Conservar los nodos y el foco cuando la lista no ha cambiado.
+  if (changed) {
+    list.innerHTML = sessionHtml;
+    lastSessionHtml = sessionHtml;
+  }
+  if (!onBody && (!changed || !inList)) return;
+  const again = focused && list.querySelector(`[data-id="${CSS.escape(focused)}"]`);
+  (again || list.querySelector('.hud-sess.hud-mine') || list.querySelector('.hud-sess'))?.focus({ preventScroll: false });
 }
 
 async function refresh() {
+  if (!open || !localized || pollRequest) return;
+  const controller = new AbortController();
+  pollRequest = controller;
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), POLL_DEADLINE_MS);
   try {
-    const res = await fetch('/api/hud', { cache: 'no-store' });
-    if (!res.ok) throw new Error(res.status);
-    render(await res.json());
+    const read = async () => {
+      const res = await fetch('/api/hud', { cache: 'no-store', signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!res.ok) throw new Error(res.status);
+      return res.json();
+    };
+    // Retire both stalled fetches and stalled decoding, even if abort is ignored.
+    const data = await Promise.race([read(), cancelled]);
+    if (pollRequest !== controller || !open) return;
+    if (controller.signal.aborted) throw new Error('HUD read deadline');
+    render(data);
   } catch {
-    byId('hud-list').innerHTML = `<p class="hud-error">${esc(t('hud.error'))}</p>`;
+    if (pollRequest === controller && open) {
+      // No mostrar lecturas anteriores como si fueran una muestra actual.
+      renderSystemMeters({});
+      byId('hud-me').innerHTML = '';
+      // Sin una muestra actual, ocultar los controles y el aviso que dependen de ella.
+      byId('hud-power').hidden = true;
+      byId('hud-restart-session').hidden = true;
+      byId('hud-restart-note').textContent = '';
+      byId('hud-restart-note').hidden = true;
+      lastSessionHtml = null;
+      byId('hud-list').innerHTML = `<p class="hud-error">${esc(t('hud.error'))}</p>`;
+    }
+  } finally {
+    clearTimeout(deadline);
+    if (pollRequest === controller) pollRequest = null;
   }
 }
 
 function startPolling() {
   stopPolling();
+  if (!open || !localized) return;
   refresh();
   pollTimer = setInterval(refresh, POLL_MS);
 }
 
 function stopPolling() {
-  if (pollTimer) clearInterval(pollTimer);
+  if (pollTimer !== null) clearInterval(pollTimer);
   pollTimer = null;
+  const previous = pollRequest;
+  pollRequest = null;
+  previous?.abort();
 }
 
 function close() {
@@ -211,8 +268,10 @@ byId('hud-cancel').addEventListener('click', cancelPower);
 function moveFocus(step) {
   const items = [...document.querySelectorAll('.hud-nav')].filter(el => el.offsetParent !== null && !el.closest('[hidden]'));
   if (!items.length) return;
-  const i = Math.max(0, items.indexOf(document.activeElement));
-  items[(i + step + items.length) % items.length].focus();
+  const i = items.indexOf(document.activeElement);
+  // Sin foco navegable, entrar por el primer o último elemento según la dirección.
+  const next = i < 0 ? (step > 0 ? 0 : items.length - 1) : (i + step + items.length) % items.length;
+  items[next].focus();
 }
 
 document.addEventListener('keydown', e => {
@@ -245,6 +304,7 @@ window.chrome?.webview?.addEventListener('message', e => {
 (async () => {
   setBackdrop();
   if (!await I18n.ready) return;
+  localized = true;
   startPolling();
   window.addEventListener('langchange', refresh);
 })();

@@ -7,13 +7,12 @@
 #include <cfgmgr32.h>
 #include <cstdio>
 #include <new>
-#include <vector>
+#include <algorithm>
+#include <memory>
 
 namespace osms::rds {
 
-// Además de OutputDebugString, se añade a %ProgramData%\OpenStreamMS\remoteidd-provider.log si
-// existe: lo crea install.ps1 con permiso de escritura para NETWORK SERVICE (la cuenta de
-// TermService). Así se puede diagnosticar sin DebugView. Si no existe, no se crea.
+// Diagnostics use debugger output; never open a predictable shared log path.
 void Log(const wchar_t* fmt, ...)
 {
     wchar_t buf[320];
@@ -22,23 +21,6 @@ void Log(const wchar_t* fmt, ...)
     _vsnwprintf_s(buf, _TRUNCATE, fmt, args);
     va_end(args);
     OutputDebugStringW(buf);
-
-    wchar_t path[MAX_PATH];
-    if (!ExpandEnvironmentStringsW(L"%ProgramData%\\OpenStreamMS\\remoteidd-provider.log", path, MAX_PATH))
-        return;
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t line[400];
-    int n = swprintf_s(line, L"%02u:%02u:%02u.%03u [%lu] %ls", t.wHour, t.wMinute, t.wSecond,
-                       t.wMilliseconds, GetCurrentProcessId(), buf);
-    char utf8[1200];
-    int len = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, line, n, utf8, sizeof(utf8), nullptr, nullptr) : 0;
-    DWORD written = 0;
-    if (len > 0) WriteFile(f, utf8, static_cast<DWORD>(len), &written, nullptr);
-    CloseHandle(f);
 }
 
 #define OSMS_IUNKNOWN                                                         \
@@ -434,7 +416,11 @@ public:
             ULONG size = sizeof(fromPath);
             if (CM_Get_Device_Interface_PropertyW(instance, &DEVPKEY_Device_InstanceId, &type,
                                                   reinterpret_cast<PBYTE>(fromPath), &size, 0) != CR_SUCCESS
-                || type != DEVPROP_TYPE_STRING)
+                || type != DEVPROP_TYPE_STRING || size < sizeof(wchar_t) ||
+                size > sizeof(fromPath) || size % sizeof(wchar_t) ||
+                fromPath[size / sizeof(wchar_t) - 1] != L'\0' ||
+                std::find(fromPath, fromPath + size / sizeof(wchar_t) - 1, L'\0') !=
+                    fromPath + size / sizeof(wchar_t) - 1)
                 return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
             instance = fromPath;
         }
@@ -444,12 +430,23 @@ public:
         if (CM_Get_Device_Interface_List_SizeW(&len, &guid, const_cast<DEVINSTID_W>(instance),
                                                CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len <= 1)
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        std::vector<wchar_t> list(len);
-        if (CM_Get_Device_Interface_ListW(&guid, const_cast<DEVINSTID_W>(instance), list.data(), len,
+        // A single exact interface is required. Do not select the first entry
+        // of an ambiguous MULTI_SZ or allocate an unbounded buffer in TermService.
+        if (len > 32768) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        auto list = std::unique_ptr<wchar_t[]>(new (std::nothrow) wchar_t[len]{});
+        if (!list) return E_OUTOFMEMORY;
+        if (CM_Get_Device_Interface_ListW(&guid, const_cast<DEVINSTID_W>(instance), list.get(), len,
                                           CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS)
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        const auto* end = list.get() + len;
+        const auto* firstEnd = std::find(list.get(), list.get() + len, L'\0');
+        if (firstEnd == list.get() || firstEnd == end || firstEnd + 1 == end || firstEnd[1] != L'\0')
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 
-        HANDLE device = CreateFileW(list.data(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        // The admission service retains a shared read/write handle. A mode
+        // notification must coexist with it without changing IOCTL permissions.
+        HANDLE device = CreateFileW(list.get(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
         if (device == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
         HRESULT hr = SendSession(device, seat);
         CloseHandle(device);

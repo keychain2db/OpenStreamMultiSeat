@@ -33,6 +33,19 @@ namespace OpenStreamMS.Core.Helpers
         public string RdpClient              { get; set; } = "freerdp";
         /// <summary>Puerto en que escucha la API REST (defecto: 5000).</summary>
         public int ApiPort                   { get; set; } = 5000;
+        /// <summary>Exact host addresses on which product-owned streaming rules allow ingress.</summary>
+        public string[] StreamingLocalAddresses { get; set; } = [];
+        /// <summary>Exact authorized client addresses. Empty lists create no remote allow rules.</summary>
+        public string[] StreamingRemoteAddresses { get; set; } = [];
+        /// <summary>Explicit public HTTPS authority for a local reverse proxy, empty by default.</summary>
+        public string ManagementHttpsAuthority { get; set; } = "";
+
+        // Qualification builds only. Ordinary builds never admit RemoteIdd.
+        // The admitted render LUID selects the GPU; this explicit adapter name is an additional qualification check.
+        public string RemoteIddLabAdapterName { get; set; } = "";
+        public int RemoteIddLabMonitorCount { get; set; } = 1;
+
+
         /// <summary>
         /// Nivel mínimo de log para todo OpenStreamMS y sus Sunshine: "Info", "Warning",
         /// "Error" u "Off" (nada). Se cambia desde el panel (Más → Ajustes).
@@ -95,7 +108,7 @@ namespace OpenStreamMS.Core.Helpers
                         Password = ""
                     },
                     SunshineExePath = Path.Combine(
-                        AppDomain.CurrentDomain.BaseDirectory, "Sunshine", "sunshine.exe"),
+                        AppDomain.CurrentDomain.BaseDirectory, "Apollo", ApolloPayload.ExecutableName),
                     RdpBackground = true,
                     VddEnabled    = false,
                 };
@@ -115,10 +128,8 @@ namespace OpenStreamMS.Core.Helpers
                  ProtectedSecretConverter.IsLegacy(user, nameof(StreamUserConfig.Password))))
                 SecureFile.WriteAllText(path, JsonSerializer.Serialize(cfg, JsonOpts));
 
-            if (!Path.IsPathRooted(cfg.SunshineExePath))
-                cfg.SunshineExePath = Path.Combine(
-                    AppDomain.CurrentDomain.BaseDirectory, cfg.SunshineExePath);
-
+            // Never honor a previously saved alternate backend executable path.
+            cfg.SunshineExePath = ApolloPayload.ExecutablePath;
 
             return cfg;
         }
@@ -126,15 +137,30 @@ namespace OpenStreamMS.Core.Helpers
         /// <summary>Persiste la configuración actual en service.config.json.</summary>
         public void Save()
         {
-            var json = JsonSerializer.Serialize(this, JsonOpts);
-            // Temporal + cambio de nombre: un corte a mitad de escritura no deja el fichero
-            // truncado (el servicio no arrancaría). El lock evita que dos guardados choquen.
+            // Serialize while holding the lock so initialization cannot be overwritten by stale state.
             lock (SaveLock)
             {
-                SecureFile.WriteAllText(ConfigFile, json);
+                SecureFile.WriteAllText(ConfigFile, JsonSerializer.Serialize(this, JsonOpts));
             }
         }
 
+        // Publicar el nombre (que habilita la autenticación) solo después de guardar.
+        internal bool TryInitializeAdmin(string username, string hash, string secret, string? path = null)
+        {
+            lock (SaveLock)
+            {
+                if (!string.IsNullOrEmpty(AdminUsername)) return false;
+                var next = (ServiceConfig)MemberwiseClone();
+                next.AdminUsername = username;
+                next.AdminPasswordHash = hash;
+                next.AuthSecret = secret;
+                SecureFile.WriteAllText(path ?? ConfigFile, JsonSerializer.Serialize(next, JsonOpts));
+                AdminPasswordHash = hash;
+                AuthSecret = secret;
+                AdminUsername = username;
+                return true;
+            }
+        }
         private static readonly object SaveLock = new();
 
         public static string FilePath => ConfigFile;

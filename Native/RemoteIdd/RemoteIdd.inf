@@ -16,9 +16,12 @@ DriverVer   = 10/26/2026,0.1.0.0 ; stampinf la sobrescribe al empaquetar
 PnpLockdown = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NT$ARCH$.10.0...19041
+%ManufacturerName% = Standard,NT$ARCH$.10.0...19041,NT$ARCH$.10.0...22000
 
 [Standard.NT$ARCH$.10.0...19041]
+%DeviceName% = RemoteIdd_Win10_Install, OsmsRemoteIdd_IndirectDisplay
+
+[Standard.NT$ARCH$.10.0...22000]
 %DeviceName% = RemoteIdd_Install, OsmsRemoteIdd_IndirectDisplay
 
 [SourceDisksFiles]
@@ -31,14 +34,21 @@ RemoteIdd.dll = 1
 UMDriverCopy = 13 ; package-relative (Driver Store): nada se copia a System32
 
 ; ---- UMDF / IddCx ----
-; Sin Include/Needs de WUDFRD.inf: ese INF solo viene en Windows 11. En Windows 10 setupapi no
-; lo encuentra ("Could not find include INF file WUDFRD.inf"), el dispositivo se queda sin
-; servicio de función (Kernel-PnP 401) y el Escritorio remoto corta la sesión al minuto (#80).
-; El reflector se declara aquí mismo, como hace rdpidd.inf de Windows 10.
-[RemoteIdd_Install.NT]
+; Windows 10 provides the reflector binary but does not ship WUDFRD.inf.
+[RemoteIdd_Win10_Install.NT]
 CopyFiles = UMDriverCopy
 
+[RemoteIdd_Install.NT]
+CopyFiles = UMDriverCopy
+Include   = WUDFRD.inf
+Needs     = WUDFRD.NT
+
+[RemoteIdd_Win10_Install.NT.hw]
+AddReg  = RemoteIdd_HardwareDeviceSettings
+
 [RemoteIdd_Install.NT.hw]
+Include = WUDFRD.inf
+Needs   = WUDFRD.NT.HW
 AddReg  = RemoteIdd_HardwareDeviceSettings
 
 ; IndirectKmd es el filtro de modo kernel que exige todo IDD (lo pone también RdpIdd).
@@ -48,21 +58,34 @@ AddReg  = RemoteIdd_HardwareDeviceSettings
 HKR,, "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
 HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;NS)(A;;GA;;;BA)"
 
-[RemoteIdd_Install.NT.Services]
+[RemoteIdd_Win10_Install.NT.Services]
+; Associate the system reflector without overwriting its configuration.
 AddService = WUDFRd,0x000001fa,WUDFRd_ServiceInstall
 
 [WUDFRd_ServiceInstall]
 DisplayName   = %WUDFRdDisplayName%
-ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
-StartType     = 3 ; SERVICE_DEMAND_START
-ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
 ServiceBinary = %12%\WUDFRd.sys
-StartName     = \Driver\WudfRd
+
+[RemoteIdd_Install.NT.Services]
+Include = WUDFRD.inf
+Needs   = WUDFRD.NT.Services
+
+[RemoteIdd_Win10_Install.NT.Wdf]
+UmdfService              = RemoteIdd, RemoteIdd_Service
+UmdfServiceOrder         = RemoteIdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfImpersonationLevel = Identification
+UmdfHostProcessSharing   = ProcessSharingDisabled
 
 [RemoteIdd_Install.NT.Wdf]
 UmdfService              = RemoteIdd, RemoteIdd_Service
 UmdfServiceOrder         = RemoteIdd
 UmdfKernelModeClientPolicy = AllowKernelModeClients
+; Identify the capture admission caller; never impersonate its privileges.
+UmdfImpersonationLevel = Identification
 ; Un host UMDF por sesión: recomendado por Microsoft para IDD remotos (lo usa también DuoIdd).
 UmdfHostProcessSharing   = ProcessSharingDisabled
 

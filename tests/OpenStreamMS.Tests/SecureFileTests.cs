@@ -43,5 +43,29 @@ public sealed class SecureFileTests : IDisposable
         Assert.Single(Directory.GetFiles(_dir));
     }
 
+    [Fact]
+    public void InspectableDaclAcceptsOrdinaryAllowAndDenyEntries()
+    {
+        var security = new FileSecurity();
+        security.SetSecurityDescriptorSddlForm("O:SYD:(D;;FW;;;WD)(A;;FA;;;SY)");
+        SecureFile.RequireInspectableDacl(security);
+    }
+
+    [Fact]
+    public void InspectableDaclRejectsCallbackEntries()
+    {
+        var sid = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var rawAcl = new RawAcl(GenericAcl.AclRevision, 1);
+        rawAcl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)FileSystemRights.FullControl, sid, true, null));
+        var raw = new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative,
+            sid, sid, null, rawAcl);
+        var buffer = new byte[raw.BinaryLength];
+        raw.GetBinaryForm(buffer, 0);
+        var security = new FileSecurity();
+        security.SetSecurityDescriptorBinaryForm(buffer);
+        Assert.Throws<IOException>(() => SecureFile.RequireInspectableDacl(security));
+    }
+
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 }

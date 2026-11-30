@@ -6,6 +6,8 @@ let sessionsLoaded   = false;
 let sessionTimer     = null;
 let logTimer         = null;
 let logSessionId     = null;
+let logRequest       = null;
+let logNoteGeneration = 0;
 let autoScroll       = true;
 let toastTimer       = null;
 let credentialsTested = false;   // true solo si el último test de credenciales fue exitoso
@@ -50,13 +52,15 @@ window.addEventListener('langchange', () => {
 });
 
 function startRefresh() {
-  loadSessions();
-  sessionTimer = setInterval(whenVisible(loadSessions), 3000);
+  if (sessionTimer !== null) return;
+  loadSessions(true);
+  sessionTimer = setInterval(whenVisible(() => loadSessions(true)), 3000);
 }
 
 function stopRefresh() {
   clearInterval(sessionTimer);
   sessionTimer = null;
+  retireSessionPoll();
 }
 
 // Con la pestaña oculta no se sondea: una pestaña olvidada no mantiene al
@@ -66,15 +70,16 @@ function whenVisible(fn) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return;
-  if (sessionTimer) loadSessions();
+  if (document.hidden) { retireSessionPoll(); retireLogRead(); return; }
+  if (sessionTimer) loadSessions(true);
   if (logTimer) fetchLogs();
 });
 
 // ── API helper ─────────────────────────────────────────────────────────────
-async function api(method, path, body) {
+async function api(method, path, body, signal) {
   try {
     const opts = { method, credentials: 'same-origin', headers: {} };
+    if (signal) opts.signal = signal;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -87,26 +92,77 @@ async function api(method, path, body) {
     if (res.status === 401) { window.location.href = '/login.html'; return null; }
     return res;
   } catch {
-    toast(t('toast.connectionError'), true);
+    if (!signal?.aborted) toast(t('toast.connectionError'), true);
     return null;
   }
 }
 
 // ── Sesiones ───────────────────────────────────────────────────────────────
-async function loadSessions() {
+const SESSION_READ_DEADLINE_MS = 8000;
+let sessionReadSequence = 0;
+let sessionAcceptedSequence = 0;
+let sessionPoll = null;
+
+async function readSessions(sequence, controller) {
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), SESSION_READ_DEADLINE_MS);
+  try {
+    const read = async () => {
+      const res = await api('GET', '/api/sessions', undefined, controller.signal);
+      if (controller.signal.aborted || !res?.ok || sequence <= sessionAcceptedSequence) return null;
+      return res.json();
+    };
+    const snapshot = await Promise.race([read(), cancelled]);
+    return controller.signal.aborted ? null : snapshot;
+  } catch { return null; }
+  finally { clearTimeout(deadline); }
+}
+
+function retireSessionPoll() {
+  const previous = sessionPoll;
+  sessionPoll = null;
+  previous?.controller.abort();
+}
+
+async function loadSessions(poll = false) {
+  if (!poll) return refreshSessions(false);
+  if (document.hidden) return;
+  if (sessionPoll) return sessionPoll.promise;
+  const controller = new AbortController();
+  const request = { controller, promise: refreshSessions(true, controller) };
+  sessionPoll = request;
+  try { await request.promise; }
+  finally { if (sessionPoll === request) sessionPoll = null; }
+}
+
+function validSessionSnapshot(snapshot) {
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const string = value => typeof value === 'string';
+  const id = value => string(value) && value.length > 0;
+  return Array.isArray(snapshot) && snapshot.every(s => record(s) &&
+    id(s.id) && string(s.name) && id(s.state) &&
+    (s.gamepads == null || (Array.isArray(s.gamepads) && s.gamepads.every(p =>
+      record(p) && string(p.label)))) &&
+    (s.composite == null || (Array.isArray(s.composite) && s.composite.every(slot =>
+      record(slot) && id(slot.session) && string(slot.area)))));
+}
+
+async function refreshSessions(poll, controller = new AbortController()) {
+  const sequence = ++sessionReadSequence;
   // Los puestos también: la tarjeta de cada sesión dice a qué puesto está asociada.
-  const [res, seatRes] = await Promise.all([api('GET', '/api/sessions'), api('GET', '/api/seats')]);
-  if (!res) return;
-  if (!res.ok) return;
-  sessions = await res.json();
+  const [snapshot] = await Promise.all([readSessions(sequence, controller), poll ? pollSeats() : loadSeats(false)]);
+  if (controller.signal.aborted || sequence <= sessionAcceptedSequence || !validSessionSnapshot(snapshot)) return;
+  sessionAcceptedSequence = sequence;
+  sessions = snapshot;
   sessionsLoaded = true;
-  if (seatRes && seatRes.ok) seats = await seatRes.json();
   // Con una sesión o un puesto en marcha este PC está codificando vídeo: en automático,
   // efectos reducidos (sin desenfoque ni animaciones) para no quitarle GPU.
   if (window.Theme) {
     // Sin el dato de clientes (Sunshine sin /api/streams) se supone que una sesión activa emite.
     const streaming = s => s.state === 'Running' &&
-      (s.clientsMoonlight == null || s.clientsWebRtc == null || s.clientsMoonlight + s.clientsWebRtc > 0);
+      (s.clientsMoonlight == null || s.clientsMoonlight > 0);
     Theme.setBusy(sessions.some(streaming) ||
                   seats.some(s => s.state === 'Running' || s.state === 'Starting'));
     updateEffectsHint();
@@ -136,6 +192,25 @@ function renderSessions() {
   renderInto(grid, html);
 }
 
+// Display requested protocol reservations, not live listeners. A pending mode
+// never advertises an address as connectable, even if a native port is saved.
+function protocolChips(s) {
+  if (s.streamProtocol === 'Moonlight') {
+    return `<span class="chip chip-moonlight" title="Moonlight / Artemis">${uiIcon('moon')}Moonlight / Artemis <b>${esc(s.sunshineStreamPort)}</b></span>`;
+  }
+  if (!['WebRtc', 'Both'].includes(s.streamProtocol)) return '';
+  const valid = p => Number.isInteger(p) && p >= 1024 && p <= 65535;
+  const label = t(s.streamProtocol === 'Both' ? 'proto.pendingBoth' : 'proto.pendingWebRtc');
+  const details = [];
+  if (s.streamProtocol === 'Both' && valid(s.sunshineStreamPort)) details.push(`Moonlight / Artemis ${s.sunshineStreamPort}`);
+  if (valid(s.webRtcPort)) details.push(`${t('proto.signalingPort')}: ${s.webRtcPort}`);
+  if (valid(s.webRtcMediaPortMin) && valid(s.webRtcMediaPortMax) && s.webRtcMediaPortMin <= s.webRtcMediaPortMax) {
+    details.push(`${t('proto.mediaMin')}: ${s.webRtcMediaPortMin} – ${t('proto.mediaMax')}: ${s.webRtcMediaPortMax}`);
+  }
+  const summary = details.join(' · ');
+  return `<span class="chip chip-protocol-pending" title="${esc(t('proto.pendingHint'))}">${uiIcon('web')}${esc(label)}${summary ? ` <b>${esc(summary)}</b>` : ''}</span>`;
+}
+
 // Una sesión: miniatura de su pantalla, nombre, estado, botón de encender y el resto en "⋯".
 function renderCard(s) {
   const isRunning = s.state === 'Running';
@@ -149,11 +224,7 @@ function renderCard(s) {
     : `<button type="button" class="power-btn ${isRunning ? 'on' : 'off'}" onclick="${isRunning ? 'stopSession' : 'startSession'}('${s.id}')"
                title="${esc(t(isRunning ? 'btn.stop' : 'btn.start'))}" aria-label="${esc(t(isRunning ? 'btn.stop' : 'btn.start'))}: ${esc(s.name)}" aria-pressed="${isRunning}">${uiIcon('power')}</button>`;
 
-  const protos = [];
-  if (s.streamProtocol !== 'WebRtc')
-    protos.push(`<span class="chip chip-moonlight" title="Moonlight">${uiIcon('moon')}Moonlight <b>${s.sunshineStreamPort}</b></span>`);
-  if (s.streamProtocol !== 'Moonlight')
-    protos.push(`<span class="chip chip-webrtc" title="WebRTC · UDP ${s.webRtcMediaPortMin}-${s.webRtcMediaPortMax}">${uiIcon('web')}WebRTC <b>${s.webRtcPort}</b></span>`);
+  const protos = protocolChips(s);
 
   return `
     <div class="session-card state-${s.state.toLowerCase()}" id="card-${s.id}">
@@ -170,15 +241,15 @@ function renderCard(s) {
         </div>
         ${power}
       </div>
-      <div class="card-chips">${protos.join('')}${sessionSeatLine(s)}${padsChip(s)}${clientsChip(s)}${compositeMemberChip(s)}</div>
+      <div class="card-chips">${protos}${sessionSeatLine(s)}${padsChip(s)}${clientsChip(s)}${compositeMemberChip(s)}</div>
       ${s.gamepads && s.gamepads.length && s.gamepadsIsolated === false
         ? `<div class="card-warning">${esc(t('pads.notIsolated'))}</div>` : ''}
       ${metricsSlot(s)}
       ${startProgress(s)}
       ${rdpWarning(s)}
       ${steamWarning(s)}
-      ${s.streamProtocol !== 'Moonlight' && !s.sunshineSupportsWebRtc
-        ? `<div class="card-warning">${esc(t('proto.unsupported'))}</div>` : ''}
+      ${s.streamProtocol !== 'Moonlight'
+        ? `<div class="card-warning">${esc(t('proto.apolloUnsupported'))}</div>` : ''}
       ${errorBox(s)}
       <div class="card-footer">
         <label class="toggle" title="${esc(t('card.autostart_title'))}">
@@ -206,6 +277,7 @@ function sessionMenu(e, id) {
     { icon: 'log',      label: t('btn.log'),      run: () => openLogModal(s.id, s.name) },
     ...(s.composite ? [] : [
       { icon: 'gamepad',  label: t('pads.menu'),    run: () => openPadsModal(s.id), disabled: s.local, hint: t('pads.localDisabled') },
+      { icon: 'gear', label: t('proto.reservations'), run: () => openProtocolModal(s.id), disabled: !['Created', 'Stopped', 'Error'].includes(s.state), hint: t('comp.stopToEdit') },
     ]),
     s.composite
       ? { icon: 'grid', label: t('comp.edit'), run: () => openCompositeModal(s.id), disabled: running || busy, hint: t('comp.stopToEdit') }
@@ -217,9 +289,9 @@ function sessionMenu(e, id) {
 // Quién está conectado ahora (lo que cuenta Sunshine). Sin dato (Sunshine antiguo o
 // arrancando), no se muestra nada.
 function clientsChip(s) {
-  if (s.state !== 'Running' || s.clientsMoonlight == null || s.clientsWebRtc == null) return '';
-  const n = s.clientsMoonlight + s.clientsWebRtc;
-  const title = t('ux.clients.detail', { moonlight: s.clientsMoonlight, webrtc: s.clientsWebRtc });
+  if (s.state !== 'Running' || s.clientsMoonlight == null) return '';
+  const n = s.clientsMoonlight;
+  const title = `Moonlight: ${n}`;
   return `<span class="chip chip-clients${n ? ' active' : ''}" title="${esc(title)}">${uiIcon('users')}${esc(
     n === 0 ? t('ux.clients.none') : n === 1 ? t('ux.clients.one') : t('ux.clients.many', { n }))}</span>`;
 }
@@ -232,6 +304,80 @@ function padsChip(s) {
   const title = pads.map(p => p.label + (p.present === false ? ` (${t('seat.deviceMissing')})` : '')).join(', ');
   return `<span class="chip chip-pads${missing.length ? ' chip-missing' : ''}" title="${esc(title)}">${uiIcon('gamepad')}${esc(
     pads.length === 1 ? t('pads.chip.one') : t('pads.chip.many', { n: pads.length }))}</span>`;
+}
+
+// Saved transport settings are separate from session configuration and startup.
+let protocolSessionId = null;
+let protocolSaving = false;
+
+function updateProtocolFields() {
+  const pending = byId('protocol-mode').value !== 'Moonlight';
+  for (const id of ['protocol-port', 'protocol-media-min', 'protocol-media-max']) {
+    const field = byId(id);
+    field.disabled = !pending;
+    field.required = pending;
+  }
+}
+
+function openProtocolModal(id) {
+  const session = sessions.find(s => s.id === id);
+  if (!session || session.composite || !['Created', 'Stopped', 'Error'].includes(session.state) || protocolSaving) return;
+  protocolSessionId = id;
+  byId('protocol-mode').value = session.streamProtocol;
+  byId('protocol-port').value = session.webRtcPort || '';
+  byId('protocol-media-min').value = session.webRtcMediaPortMin || '';
+  byId('protocol-media-max').value = session.webRtcMediaPortMax || '';
+  byId('protocol-error').textContent = '';
+  byId('protocol-error').classList.add('hidden');
+  updateProtocolFields();
+  show('protocol-modal');
+  byId('protocol-mode').focus();
+}
+
+function closeProtocolModal() {
+  if (protocolSaving) return;
+  protocolSessionId = null;
+  hide('protocol-modal');
+}
+
+async function saveProtocol(e) {
+  e.preventDefault();
+  if (!protocolSessionId || protocolSaving) return;
+  const id = protocolSessionId;
+  const protocol = byId('protocol-mode').value;
+  const error = byId('protocol-error');
+  const fail = message => {
+    error.textContent = message;
+    error.classList.remove('hidden');
+  };
+  error.classList.add('hidden');
+  if (!['Moonlight', 'WebRtc', 'Both'].includes(protocol)) return;
+  const body = { protocol };
+  if (protocol !== 'Moonlight') {
+    const ports = ['protocol-port', 'protocol-media-min', 'protocol-media-max'].map(id => byId(id).valueAsNumber);
+    if (ports.some(p => !Number.isInteger(p) || p < 1024 || p > 65535) || ports[1] > ports[2]) {
+      fail(t('proto.invalidPorts'));
+      return;
+    }
+    [body.webRtcPort, body.webRtcMediaPortMin, body.webRtcMediaPortMax] = ports;
+  }
+  protocolSaving = true;
+  byId('protocol-save').disabled = true;
+  try {
+    const response = await api('PUT', `/api/sessions/${id}/protocol`, body);
+    if (!response) return;
+    if (!response.ok) {
+      fail(await response.text());
+      return;
+    }
+    toast(t('proto.savedReservations'));
+    protocolSessionId = null;
+    hide('protocol-modal');
+    await loadSessions();
+  } finally {
+    protocolSaving = false;
+    byId('protocol-save').disabled = false;
+  }
 }
 
 // ── Mandos físicos de una sesión ──────────────────────────────────────────
@@ -284,44 +430,6 @@ function sessionSeatLine(s) {
     ? t(seat.exclusiveSession ? 'card.seatInUseExclusive' : 'card.seatInUse')
     : t('card.seatIdle');
   return `<span class="chip chip-seat${inUse ? ' active' : ''}" title="${esc(t('card.seat_title'))}: ${esc(detail)}">${uiIcon('seat')}${esc(seat.name)}</span>`;
-}
-
-// ── Protocolo de streaming (Moonlight / WebRTC / ambos) ───────────────────
-function portSummary(s) {
-  const parts = [];
-  if (s.streamProtocol !== 'WebRtc')    parts.push(`Moonlight ${s.sunshineStreamPort}`);
-  if (s.streamProtocol !== 'Moonlight') parts.push(`WebRTC ${s.webRtcPort} · UDP ${s.webRtcMediaPortMin}-${s.webRtcMediaPortMax}`);
-  return `${t('card.port')} ${parts.join(' · ')}`;
-}
-
-function getProtocol() {
-  const checked = document.querySelector('#sess-modal input[name="SessProto"]:checked');
-  return checked ? checked.value : 'Both';
-}
-
-function setProtocolFields(protocol, webRtcPort, mediaMin, mediaMax) {
-  const id = { Moonlight: 'moonlight', WebRtc: 'webrtc', Both: 'both' }[protocol] || 'both';
-  byId(`sess-proto-${id}`).checked = true;
-  byId('sess-webrtc-port').value      = webRtcPort || '';
-  byId('sess-webrtc-media-min').value = mediaMin   || '';
-  byId('sess-webrtc-media-max').value = mediaMax   || '';
-  updateProtocolFields();
-}
-
-// Los campos WebRTC solo tienen sentido si el protocolo incluye WebRTC.
-function updateProtocolFields() {
-  const webrtc = getProtocol() !== 'Moonlight';
-  byId('sess-webrtc-ports').querySelectorAll('input').forEach(el => { el.disabled = !webrtc; });
-}
-
-function readProtocolFields() {
-  const num = id => parseInt(byId(id).value, 10) || 0;
-  return {
-    streamProtocol:     getProtocol(),
-    webRtcPort:         num('sess-webrtc-port'),
-    webRtcMediaPortMin: num('sess-webrtc-media-min'),
-    webRtcMediaPortMax: num('sess-webrtc-media-max'),
-  };
 }
 
 function badge(state) {
@@ -565,7 +673,6 @@ function openNewModal(reuseUser) {
   byId('sess-port').value       = 47989;
   byId('sess-advanced').open    = false;
   setResPreset(1920, 1080);
-  setProtocolFields('Both', 8000, 40000, 40019);
   updateDerivedWebPort();
   resetCredTest();
   byId('sess-isolated').checked = !!reuseUser;
@@ -584,10 +691,17 @@ function openNewModal(reuseUser) {
 // Rellena el formulario con puertos que no chocan con ninguna sesión existente.
 async function suggestPorts() {
   const res = await api('GET', '/api/sessions/ports/suggest');
-  if (!res || !res.ok || sessEditingId) return;
+  if (!res || sessEditingId) return;
+  if (!res.ok) {
+    const message = await res.text();
+    if (sessEditingId) return;
+    byId('sess-error').textContent = message;
+    byId('sess-error').style.display = '';
+    return;
+  }
   const p = await res.json();
+  if (sessEditingId) return;
   byId('sess-port').value = p.sunshineStreamPort;
-  setProtocolFields(getProtocol(), p.webRtcPort, p.webRtcMediaPortMin, p.webRtcMediaPortMax);
   updateDerivedWebPort();
   updateSessionPreview();
 }
@@ -615,7 +729,7 @@ function openEditModal(id) {
   byId('sess-scale').value        = String(s.rdpDisplayScale || 100);
   byId('sess-composition').value  = s.rdpComposition || 'Smooth';
   byId('sess-port').value         = s.sunshineStreamPort;
-  byId('sess-exe').value          = s.sunshineExePath || '';
+  byId('sess-exe').value          = '';
   byId('sess-sunshine-name').value = s.sunshineName || '';
   byId('sess-capture').value      = s.capture || '';
   byId('sess-gamepad').value      = s.gamepadType || 'ds4';
@@ -624,11 +738,10 @@ function openEditModal(id) {
   byId('sess-output').value       = s.outputName || '';
   byId('sess-origin').value       = s.originWebUiAllowed || '';
   byId('sess-panel-user').value   = s.sunshineAuthUser || '';
-  byId('sess-panel-pass').value   = s.sunshineAuthPass || '';
+  byId('sess-panel-pass').value   = ''; // Write-only: blank preserves the existing password.
   byId('sess-rotate').checked     = !!s.rotateSunshineCredentials;
   byId('sess-advanced').open      = false;
   setResPreset(s.rdpWidth, s.rdpHeight);
-  setProtocolFields(s.streamProtocol, s.webRtcPort, s.webRtcMediaPortMin, s.webRtcMediaPortMax);
   updateDerivedWebPort();
   fillReuseOptions('');
   setSessTexts();
@@ -667,7 +780,7 @@ async function submitSession(e) {
   const local    = isLocalKind();
   const isolated = !local && byId('sess-isolated').checked;
   const port     = parseInt(byId('sess-port').value, 10);
-  if (!(port >= 1024 && port <= 65514)) {
+  if (!(port >= 1029 && port <= 65514)) {
     byId('sess-advanced').open = true;
     fail(t('ux.err.port'));
     byId('sess-port').focus();
@@ -678,9 +791,12 @@ async function submitSession(e) {
   // pregunta antes. El estado se consulta al servidor: la lista no se refresca con el modal abierto.
   let restartIfActive = false;
   if (editing) {
-    let state = (sessions.find(x => x.id === editing) || {}).state;
     const r = await api('GET', `/api/sessions/${editing}`);
-    if (r && r.ok) state = (await r.json()).state;
+    if (!r || !r.ok) return;
+    const latest = await r.json();
+    const state = latest.state;
+    if (latest.streamProtocol !== 'Moonlight' &&
+        !await ask(t('proto.apolloConvert'), { danger: true })) return;
     if (state === 'Running' || state === 'Starting') {
       if (!await ask(t('confirm.stopToApply'), { danger: true, ok: t('btn.stopAndApply') })) return;
       restartIfActive = true;
@@ -729,7 +845,7 @@ async function submitSession(e) {
       isolatedEphemeral:  isolated && byId('sess-ephemeral').checked,
       reuseIsolatedUser:  isolated && byId('sess-reuse-row').style.display !== 'none'
                             ? (byId('sess-reuse').value || null) : null,
-      ...readProtocolFields(),
+      streamProtocol:     'Moonlight',
     };
     if (editing) body.restartIfActive = restartIfActive;
 
@@ -770,6 +886,8 @@ async function submitSession(e) {
 
 // ── Modal: log ─────────────────────────────────────────────────────────────
 function openLogModal(id, name) {
+  retireLogRead();
+  clearInterval(logTimer);
   logSessionId = id;
   autoScroll   = true;
   document.getElementById('scroll-toggle').checked = true;
@@ -777,6 +895,8 @@ function openLogModal(id, name) {
   document.getElementById('log-box').innerHTML = `<span class="log-empty">${esc(t('log.loading'))}</span>`;
   document.getElementById('log-status').textContent = '';
   logLines = []; logUpdated = null; logPaused = false;
+  logRenderedHtml = null;
+  logRenderedInput = null;
   byId('log-search').value = '';
   byId('log-pause').textContent = t('log.pause');
   byId('log-pause').setAttribute('aria-pressed', 'false');
@@ -790,40 +910,78 @@ function openLogModal(id, name) {
 
 // Con un nivel distinto de Info el log de la sesión solo tiene parte: se dice, con el atajo a Ajustes.
 async function showLogLevelNote() {
+  const generation = ++logNoteGeneration;
   const note = document.getElementById('log-level-note');
   note.classList.add('hidden');
-  const res = await api('GET', '/api/settings');
-  if (!res || !res.ok) return;
-  const { logLevel } = await res.json();
-  if (logLevel === 'Info') return;
-  note.innerHTML = `${esc(t('log.levelNote', { level: t('settings.log.' + logLevel) }))}
-    <button type="button" class="btn btn-ghost btn-xs" onclick="closeLogModal(); openSettingsModal('log')">${esc(t('settings.title'))}</button>`;
-  note.classList.remove('hidden');
+  try {
+    const res = await api('GET', '/api/settings');
+    if (generation !== logNoteGeneration || !res || !res.ok) return;
+    const data = await res.json();
+    if (generation !== logNoteGeneration || !logSessionId ||
+        !['Warning', 'Error', 'Off'].includes(data?.logLevel)) return;
+    note.innerHTML = `${esc(t('log.levelNote', { level: t('settings.log.' + data.logLevel) }))}
+      <button type="button" class="btn btn-ghost btn-xs" onclick="closeLogModal(); openSettingsModal('log')">${esc(t('settings.title'))}</button>`;
+    note.classList.remove('hidden');
+  } catch {
+    // The optional settings notice must not interrupt the log viewer.
+  }
 }
 
 function closeLogModal() {
+  ++logNoteGeneration;
+  retireLogRead();
   clearInterval(logTimer);
   logTimer = null;
   logSessionId = null;
   logLines = [];   // con el modal cerrado no se guarda nada
+  logRenderedHtml = null;
+  logRenderedInput = null;
   hide('log-modal');
   startRefresh();
 }
 
-async function fetchLogs() {
-  if (!logSessionId || logPaused) return;
-  const lines = document.getElementById('log-lines').value;
-  const res   = await api('GET', `/api/sessions/${logSessionId}/logs?lines=${lines}`);
-  if (!res || !res.ok) return;
+function retireLogRead() {
+  const previous = logRequest;
+  logRequest = null;
+  previous?.controller.abort();
+}
 
-  const data = await res.json();
-  logLines = data.lines;
-  logUpdated = new Date();
-  renderLogs();
+async function fetchLogs() {
+  if (!logSessionId || logPaused || document.hidden) return;
+  const id = logSessionId;
+  const lines = document.getElementById('log-lines').value;
+  if (logRequest?.id === id && logRequest.lines === lines) return;
+  retireLogRead();
+  const controller = new AbortController();
+  const request = { id, lines, controller };
+  logRequest = request;
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), 8000);
+  try {
+    const read = async () => {
+      const res = await api('GET', `/api/sessions/${id}/logs?lines=${lines}`, undefined, controller.signal);
+      if (controller.signal.aborted || !res || !res.ok) return null;
+      return res.json();
+    };
+    const data = await Promise.race([read(), cancelled]);
+    if (logRequest !== request || controller.signal.aborted || logSessionId !== id ||
+        logPaused || document.hidden || document.getElementById('log-lines').value !== lines ||
+        !Array.isArray(data?.lines) || !data.lines.every(line => typeof line === 'string')) return;
+    logLines = data.lines;
+    logUpdated = new Date();
+    renderLogs();
+  } catch {
+    // Keep the previous valid display; a later poll can recover.
+  } finally {
+    clearTimeout(deadline);
+    if (logRequest === request) logRequest = null;
+  }
 }
 
 // Líneas "[hh:mm:ss.fff] [NIVEL] mensaje": color por nivel, filtro y búsqueda (en el navegador).
-let logLines = [], logUpdated = null, logPaused = false;
+let logLines = [], logUpdated = null, logPaused = false, logRenderedHtml = null, logRenderedInput = null;
 const LOG_LEVEL_RX = /^\[[^\]]*\] \[(ERROR|WARNING|INFO|DEBUG)\]/;
 
 function renderLogs() {
@@ -831,40 +989,74 @@ function renderLogs() {
   const status = document.getElementById('log-status');
   const level = byId('log-level').value;
   const q = byId('log-search').value.trim().toLowerCase();
-  const shown = logLines.filter(line => {
+  // Nonempty log markup depends only on the ordered snapshot and filters.
+  const previous = logRenderedInput;
+  const unchanged = previous && previous.level === level && previous.q === q &&
+    previous.lines.length === logLines.length && logLines.every((line, i) => line === previous.lines[i]);
+  const shown = unchanged ? null : logLines.filter(line => {
     const lvl = (LOG_LEVEL_RX.exec(line) || [])[1];
     if (level === 'error' && lvl !== 'ERROR') return false;
     if (level === 'warn' && lvl !== 'ERROR' && lvl !== 'WARNING') return false;
     return !q || line.toLowerCase().includes(q);
   });
 
+  const shownCount = unchanged ? previous.count : shown.length;
   const time = logUpdated ? logUpdated.toLocaleTimeString(I18n.lang.replace('_', '-')) : '';
   status.textContent = (level !== 'all' || q)
-    ? t('log.matches', { shown: shown.length, count: logLines.length, time })
+    ? t('log.matches', { shown: shownCount, count: logLines.length, time })
     : t('log.status', { count: logLines.length, time });
   if (logPaused) status.textContent += ` · ${t('log.paused')}`;
 
-  if (shown.length === 0) {
-    box.innerHTML = `<span class="log-empty">${esc(t(logLines.length ? 'log.noMatches' : 'log.empty'))}</span>`;
+  if (unchanged) {
+    previous.lines = logLines;
+    return;
+  }
+  if (shownCount === 0) {
+    logRenderedInput = null; // Empty messages are localized on every observation.
+    const html = `<span class="log-empty">${esc(t(logLines.length ? 'log.noMatches' : 'log.empty'))}</span>`;
+    if (logRenderedHtml !== html) { box.innerHTML = html; logRenderedHtml = html; }
     return;
   }
 
   const mark = text => {
     if (!q) return esc(text);
-    let out = '', i = 0, k;
+    let out = '', i = 0, from = 0, k;
     const lower = text.toLowerCase();
-    while ((k = lower.indexOf(q, i)) >= 0) {
-      out += esc(text.slice(i, k)) + `<mark>${esc(text.slice(k, k + q.length))}</mark>`;
-      i = k + q.length;
+    // Lowercasing can expand a character (e.g. U+0130). Map matches
+    // back to whole original characters only when offsets have changed.
+    let starts, ends;
+    if (lower.length !== text.length) {
+      starts = []; ends = [];
+      let offset = 0;
+      for (const ch of text) {
+        const end = offset + ch.length;
+        for (let n = 0; n < ch.toLowerCase().length; n++) {
+          starts.push(offset); ends.push(end);
+        }
+        offset = end;
+      }
+    }
+    while ((k = lower.indexOf(q, from)) >= 0) {
+      from = k + q.length;
+      const start = starts ? starts[k] : k;
+      const end = ends ? ends[from - 1] : from;
+      if (end <= i) continue;
+      out += esc(text.slice(i, Math.max(i, start))) + `<mark>${esc(text.slice(Math.max(i, start), end))}</mark>`;
+      i = end;
     }
     return out + esc(text.slice(i));
   };
-  const wasAtBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 10;
-  box.innerHTML = shown.map(line => {
+  const html = shown.map(line => {
     const lvl = ((LOG_LEVEL_RX.exec(line) || [])[1] || 'none').toLowerCase();
     return `<span class="log-line lvl-${lvl}">${mark(line)}</span>`;
   }).join('\n');
-  if (autoScroll && wasAtBottom) box.scrollTop = box.scrollHeight;
+  if (logRenderedHtml !== html) {
+    const wasAtBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 10;
+    box.innerHTML = html;
+    logRenderedHtml = html;
+    if (autoScroll && wasAtBottom) box.scrollTop = box.scrollHeight;
+  }
+  logRenderedInput = { lines: logLines, level, q, count: shownCount };
 }
 
 // Pausa: deja de pedir líneas nuevas para leer con calma (el modal sigue abierto).
@@ -874,7 +1066,7 @@ function toggleLogPause() {
   btn.textContent = t(logPaused ? 'log.resume' : 'log.pause');
   btn.setAttribute('aria-pressed', String(logPaused));
   btn.classList.toggle('active', logPaused);
-  if (logPaused) renderLogs(); else fetchLogs();
+  if (logPaused) { retireLogRead(); renderLogs(); } else fetchLogs();
 }
 
 // ── Puerto derivado (stream + 1 = panel HTTPS interno) ────────────────────
@@ -944,6 +1136,7 @@ function handleBackdropClick(e, id) {
 function closeModal(id) {
   const close = {
     'sess-modal':     closeSessionModal,
+    'protocol-modal': closeProtocolModal,
     'comp-modal':     closeCompositeModal,
     'log-modal':      closeLogModal,
     'rdp-modal':      closeRdpModal,
@@ -1501,20 +1694,20 @@ document.addEventListener('keydown', e => {
 let menuWidth = innerWidth;
 window.addEventListener('resize', () => { if (innerWidth !== menuWidth) { menuWidth = innerWidth; closeMenu(); } });
 
-// Una píldora para las tres dependencias: verde si todas están bien; si no, cuántas faltan.
+// Una píldora para las tres dependencias: verde solo si todas están listas.
 function updateSystemPill() {
-  const pills = ['rdp-pill', 'vigem-pill', 'hidhide-pill'].map(id => document.getElementById(id)).filter(Boolean);
+  const pills = ['rdp-pill', 'vigem-pill', 'hidhide-pill'].map(id => document.getElementById(id));
   const sys = document.getElementById('sys-pill'), state = document.getElementById('sys-pill-state');
-  if (!sys || !pills.length) return;
-  const known = pills.filter(p => [...p.classList].some(c => c.startsWith('status-pill-') && c !== 'status-pill'));
-  const working = pills.some(p => p.classList.contains('status-pill-working'));
-  const bad = pills.filter(p => !['status-pill-ok', 'status-pill-working', 'status-pill-pending']
-                                   .some(c => p.classList.contains(c))).length;
-  sys.classList.remove('status-pill-ok', 'status-pill-missing', 'status-pill-working', 'status-pill-warn');
-  if (known.length < pills.length) { state.textContent = '…'; return; }
-  if (working)  { sys.classList.add('status-pill-working'); state.textContent = t('rdp.state.working'); }
-  else if (bad) { sys.classList.add('status-pill-warn');    state.textContent = t('nav.systemIssues', { n: bad }); }
-  else          { sys.classList.add('status-pill-ok');      state.textContent = t('nav.systemOk'); }
+  if (!sys || !state) return;
+  const statuses = ['ok', 'missing', 'broken', 'working', 'warn', 'pending'];
+  const current = pills.map(p => statuses.find(s => p?.classList.contains(`status-pill-${s}`)));
+  sys.classList.remove(...statuses.map(s => `status-pill-${s}`));
+  if (current.some(s => !s)) { state.textContent = '…'; return; }
+  const bad = current.filter(s => ['missing', 'broken', 'warn'].includes(s)).length;
+  if (current.includes('working')) { sys.classList.add('status-pill-working'); state.textContent = t('rdp.state.working'); }
+  else if (bad) { sys.classList.add('status-pill-warn'); state.textContent = t('nav.systemIssues', { n: bad }); }
+  else if (current.includes('pending')) { sys.classList.add('status-pill-pending'); state.textContent = t('rdp.state.pending'); }
+  else { sys.classList.add('status-pill-ok'); state.textContent = t('nav.systemOk'); }
 }
 
 // ── Pestañas: indicador que se desliza bajo la activa ─────────────────────
@@ -1546,9 +1739,7 @@ function updateSessionPreview() {
   const name = byId('sess-name').value.trim();
   const fps = byId('sess-fps').value || 60;
   const { w, h } = getResolution();
-  const proto = getProtocol();
   const port = byId('sess-port').value;
-  const webPort = byId('sess-webrtc-port').value;
   const isolated = byId('sess-isolated').checked;
   // La miniatura toma la forma de la resolución (ultrapanorámicas más anchas).
   const ratio = w > 0 && h > 0 ? w / h : 16 / 9;
@@ -1556,9 +1747,7 @@ function updateSessionPreview() {
   const screen = local
     ? `<div class="preview-screen">${uiIcon('pc')}<span class="preview-fps">${esc(t('card.localShort'))}</span></div>`
     : `<div class="preview-screen" style="width:${pw}px"><span class="preview-res">${w}×${h}</span><span class="preview-fps">${esc(fps)} ${esc(t('unit.fps'))}</span></div>`;
-  const chips = [];
-  if (proto !== 'WebRtc')    chips.push(`<span class="chip chip-moonlight">${uiIcon('moon')}Moonlight <b>${esc(port || '')}</b></span>`);
-  if (proto !== 'Moonlight') chips.push(`<span class="chip chip-webrtc">${uiIcon('web')}WebRTC <b>${esc(webPort || '')}</b></span>`);
+  const chips = [`<span class="chip chip-moonlight">${uiIcon('moon')}Moonlight <b>${esc(port || '')}</b></span>`];
   const editingSession = sessEditingId && sessions.find(x => x.id === sessEditingId);
   const reuse = local || !isolated ? ''
               : byId('sess-reuse').value || (editingSession && editingSession.isolated && editingSession.isolatedUser) || '';
@@ -1824,13 +2013,9 @@ async function renderConnectInfo(s) {
       <button type="button" class="connect-addr" onclick="copyText(this.dataset.addr)" data-addr="${esc(addr)}"
               title="${esc(t('ux.copy'))}">${esc(addr)}</button>
     </div>`;
-  const rows = [];
-  if (s.streamProtocol !== 'WebRtc')
-    rows.push(row('moon', t('ux.connect.moonlight'), t('ux.connect.moonlightHow'),
-                  s.sunshineStreamPort === 47989 ? ip : `${ip}:${s.sunshineStreamPort}`));
-  if (s.streamProtocol !== 'Moonlight')
-    rows.push(row('web', t('ux.connect.webrtc'), t('ux.connect.webrtcHow'),
-                  s.webRtcPort === 8000 ? ip : `${ip}:${s.webRtcPort}`));
+  const rows = s.streamProtocol === 'Moonlight'
+    ? [row('moon', t('ux.connect.moonlight'), t('ux.connect.moonlightHow'),
+           s.sunshineStreamPort === 47989 ? ip : `${ip}:${s.sunshineStreamPort}`)] : [];
   const others = addresses.slice(1);
   box.innerHTML = `
     <h4 class="dep-log-label">${esc(t('ux.connect.addTitle'))}</h4>

@@ -3,7 +3,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const assert = require('node:assert/strict');
-const { chromium } = require('playwright');
 const web = path.resolve(process.env.I18N_WEB_ROOT || path.join(__dirname, '../Core/wwwroot'));
 const output = path.resolve(process.env.I18N_TEST_OUTPUT || path.join(__dirname, '../artifacts/i18n'));
 fs.mkdirSync(output, { recursive: true });
@@ -15,11 +14,19 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 const results = [];
-const driverFixture = require('./fixtures/driver-log.json');
 (async () => {
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { chromium } = require('playwright');
+  const driverFixture = require('./fixtures/driver-log.json');
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
   const origin = process.env.I18N_BASE_URL || 'http://127.0.0.1:' + server.address().port;
-  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  const executablePath = process.env.I18N_BROWSER_EXECUTABLE;
+  const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : { channel: 'msedge' }) });
   try {
     const langs = fs.readdirSync(path.join(web, 'locales')).map(f => f.slice(0, -5));
     for (const lang of langs) {
@@ -152,7 +159,13 @@ const driverFixture = require('./fixtures/driver-log.json');
       results.push({ check: 'fallback-' + mode, status: 'passed' });
       await context.close();
     }
-    fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify(results, null, 2));
     console.log('PASS:', results.length, `checks: ${langs.length*3} page/language combinations, ${langs.length} switching/persistence checks, representative responsive cases, 3 fallback cases.`);
   } finally { await browser.close(); }
-})().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => server.close());
+})().catch(e => {
+  results.push({ check: 'browser-suite', status: 'failed', error: String(e) });
+  console.error(e);
+  process.exitCode = 1;
+}).finally(() => {
+  server.close();
+  fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify(results, null, 2));
+});

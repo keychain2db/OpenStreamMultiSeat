@@ -1,3 +1,5 @@
+using Microsoft.Win32.SafeHandles;
+using System.ComponentModel;
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -83,15 +85,67 @@ internal sealed class SeatChannel(Stream stream) : IDisposable
 
     public void SendJson(JsonObject obj) => Send(SeatMsg.Json, JsonSerializer.SerializeToUtf8Bytes(obj));
 
+    // Management messages have one nominal budget covering both lock contention
+    // and the overlapped write. A partial packet cannot be retried on this stream.
+    internal void SendControlJson(JsonObject obj, int timeoutMs = 5000)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(obj);
+        if (payload.Length is <= 0 or > MaxHandshake || timeoutMs <= 0)
+            throw new InvalidDataException("Invalid seat control message or deadline.");
+        var packet = new byte[5 + payload.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(packet, payload.Length);
+        packet[4] = (byte)SeatMsg.Json;
+        payload.CopyTo(packet, 5);
+        using var deadline = new CancellationTokenSource(timeoutMs);
+        bool entered = false;
+        try
+        {
+            entered = Monitor.TryEnter(_write, timeoutMs);
+            if (!entered) throw new TimeoutException("Seat control writer is busy.");
+            deadline.Token.ThrowIfCancellationRequested();
+            stream.WriteAsync(packet.AsMemory(), deadline.Token).AsTask().GetAwaiter().GetResult();
+            stream.FlushAsync(deadline.Token).GetAwaiter().GetResult();
+            deadline.Token.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            // Closing the channel also interrupts a competing media writer.
+            // Native cancellation/disposal may outlast the nominal deadline.
+            try { stream.Dispose(); } catch { }
+            throw;
+        }
+        finally { if (entered) Monitor.Exit(_write); }
+    }
+
+    internal static bool ControlHeader(SeatMsg type, int length) =>
+        type == SeatMsg.Json && length is > 0 and <= MaxHandshake;
+
+
     /// <summary>Bloquea hasta el siguiente mensaje; null si la tubería se cerró.</summary>
-    public (SeatMsg Type, byte[] Data)? Receive()
+    public (SeatMsg Type, byte[] Data)? Receive(Func<SeatMsg, int, bool>? allowHeader = null)
     {
         if (!ReadExactly(_header)) return null;
         int len = BinaryPrimitives.ReadInt32LittleEndian(_header);
-        if (len < 0 || len > MaxMessage) throw new InvalidDataException($"Mensaje de {len} bytes");
+        if (len < 0 || len > MaxMessage || (allowHeader is not null && !allowHeader((SeatMsg)_header[4], len)))
+            throw new InvalidDataException("Invalid seat message type or length.");
         var data = new byte[len];
         if (len > 0 && !ReadExactly(data)) return null;
         return ((SeatMsg)_header[4], data);
+    }
+
+    // Startup messages are small control records, never frame payloads. Keep
+    // the connection deadline active through the entire initial read.
+    internal const int MaxHandshake = 16 * 1024;
+
+    internal async Task<JsonObject> ReceiveHandshakeAsync(CancellationToken cancellationToken)
+    {
+        await stream.ReadExactlyAsync(_header.AsMemory(), cancellationToken);
+        int len = BinaryPrimitives.ReadInt32LittleEndian(_header);
+        if (_header[4] != (byte)SeatMsg.Json || len <= 0 || len > MaxHandshake)
+            throw new InvalidDataException("Invalid seat handshake message.");
+        var data = new byte[len];
+        await stream.ReadExactlyAsync(data.AsMemory(), cancellationToken);
+        return ParseJson(data);
     }
 
     private bool ReadExactly(byte[] buf)
@@ -118,16 +172,60 @@ internal static class SeatPipes
     /// Tubería del servicio para un proceso de puesto: solo SYSTEM y el usuario indicado
     /// pueden abrirla. El nombre es aleatorio y se pasa por línea de comandos.
     /// </summary>
-    public static NamedPipeServerStream CreateServer(string name, SecurityIdentifier? client = null)
+    public static NamedPipeServerStream CreateServer(string name, SecurityIdentifier client)
     {
-        var security = new PipeSecurity();
-        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(client ?? new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.ReadWrite, AccessControlType.Allow));
-        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous, 1 << 20, 1 << 20, security);
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!identity.IsSystem) throw new UnauthorizedAccessException("Seat pipe server requires LocalSystem.");
+        // Specific client rights exclude FILE_APPEND_DATA/FILE_CREATE_PIPE_INSTANCE.
+        string sddl = $"O:SYD:P(A;;GA;;;SY)(A;;0x0012008b;;;{client.Value})";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out IntPtr sd, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        SafePipeHandle handle;
+        try
+        {
+            var attributes = new SECURITY_ATTRIBUTES { Length = Marshal.SizeOf<SECURITY_ATTRIBUTES>(), Descriptor = sd };
+            // Duplex, overlapped, first instance; reject remote clients.
+            handle = CreateNamedPipeW($@"\\.\pipe\{name}", 0x40080003, 0x8, 1, 1 << 20, 1 << 20, 0, ref attributes);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new Win32Exception(error, "Cannot create trusted seat pipe.");
+            }
+        }
+        finally { LocalFree(sd); }
+        try { return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle); }
+        catch { handle.Dispose(); throw; }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES
+    {
+        public int Length;
+        public IntPtr Descriptor;
+        [MarshalAs(UnmanagedType.Bool)] public bool Inherit;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr descriptor, out uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances,
+        uint outBuffer, uint inBuffer, uint timeout, ref SECURITY_ATTRIBUTES attributes);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
+    [DllImport("advapi32.dll", ExactSpelling = true)]
+    private static extern uint GetSecurityInfo(SafePipeHandle handle, uint type, uint information,
+        out IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    internal static bool ClientInSession(NamedPipeServerStream server, uint expected) =>
+        GetNamedPipeClientSessionId(server.SafePipeHandle, out uint actual) && actual == expected;
+
+    internal static NamedPipeClientStream CreateClient(string name) => new(".", name,
+        PipeAccessRights.ReadData | PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes |
+        PipeAccessRights.ReadExtendedAttributes | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize,
+        PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
 
     public static string NewName(string kind) => $"OpenStreamMS.Seat.{kind}.{Guid.NewGuid():N}";
 
@@ -157,10 +255,14 @@ internal static class SeatPipes
     /// </summary>
     public static SeatChannel Connect(string name, int timeoutMs = 15000)
     {
-        var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
-        client.Connect(timeoutMs);
-        RequireServiceServer(client);
-        return new SeatChannel(client);
+        var client = CreateClient(name);
+        try
+        {
+            client.Connect(timeoutMs);
+            RequireServiceServer(client);
+            return new SeatChannel(client);
+        }
+        catch { client.Dispose(); throw; }
     }
 
     /// <summary>
@@ -170,12 +272,18 @@ internal static class SeatPipes
     /// </summary>
     public static void RequireServiceServer(NamedPipeClientStream client)
     {
-        if (OpenStreamMS.Core.Helpers.LocalCaller.PipeServerSession(client) != 0)
+        // Session zero alone is not a trust boundary. Read ownership from the
+        // connected kernel object, before sending any data or accepting commands.
+        uint result = GetSecurityInfo(client.SafePipeHandle, 1 /* SE_FILE_OBJECT */, 1 /* OWNER_SECURITY_INFORMATION */,
+            out IntPtr owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out IntPtr descriptor);
+        try
         {
-            int pid = OpenStreamMS.Core.Helpers.LocalCaller.PipeServerPid(client);
-            client.Dispose();
-            throw new UnauthorizedAccessException($"La tubería no es del servicio (proceso {pid}).");
+            if (result != 0 || owner == IntPtr.Zero ||
+                !new SecurityIdentifier(owner).IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                OpenStreamMS.Core.Helpers.LocalCaller.PipeServerSession(client) != 0)
+                throw new UnauthorizedAccessException("Seat pipe is not owned by LocalSystem in session zero.");
         }
+        finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
     }
 
     public static byte[] GuidBytes(Guid id) => id.ToByteArray();

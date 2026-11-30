@@ -24,10 +24,10 @@ namespace OpenStreamMS.Core.Helpers;
 ///
 /// SEGURIDAD:
 ///   - Contraseña aleatoria (24 chars, 4 clases), guardada como secreto local de LSA
-///     (<see cref="IsolatedUserSecret"/>, solo legible por SYSTEM) y reutilizada en cada
+///     (<see cref="IsolatedUserSecret"/>, protegido por LSA junto con el SID) y reutilizada en cada
 ///     arranque. No se rota: restablecer la contraseña de una cuenta local deja inservibles
 ///     sus claves DPAPI, y con ellas el inicio de sesión guardado de Steam y las contraseñas
-///     de los navegadores. Solo se restablece si no hay secreto o ya no vale.
+///     de los navegadores. Si no se puede verificar el secreto y SID, se requiere revisión manual.
 ///   - Usuario oculto de la pantalla de login (SpecialAccounts\UserList).
 ///   - Miembro únicamente de Users + Remote Desktop Users. Donde no existe ese grupo
 ///     (Windows Home), recibe directamente el derecho de inicio de sesión remoto y
@@ -51,10 +51,6 @@ internal static class IsolatedUserManager
 
     [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
     static extern int NetUserAdd(string? servername, int level, ref USER_INFO_1 buf, out int parmErr);
-
-    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
-    static extern int NetUserSetInfo(string? servername, string username, int level,
-                                     ref USER_INFO_1003 buf, out int parmErr);
 
     [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
     static extern int NetUserDel(string? servername, string username);
@@ -82,7 +78,6 @@ internal static class IsolatedUserManager
 
     const int LOGON32_LOGON_NETWORK    = 3;
     const int LOGON32_PROVIDER_DEFAULT = 0;
-    const int ERROR_LOGON_FAILURE      = 1326;
 
     [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool DeleteProfile(string lpSidString, string? lpProfilePath, string? lpComputerName);
@@ -111,12 +106,6 @@ internal static class IsolatedUserManager
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct USER_INFO_1003
-    {
-        public string usri1003_password;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct LOCALGROUP_MEMBERS_INFO_3
     {
         public string lgrmi3_domainandname;
@@ -124,7 +113,6 @@ internal static class IsolatedUserManager
 
     const int  NERR_Success          = 0;
     const int  NERR_UserNotFound     = 2221;
-    const int  NERR_UserExists       = 2224;
     const int  ERROR_MEMBER_IN_ALIAS = 1378;   // ya es miembro del grupo
     const int  ERROR_FILE_NOT_FOUND  = 2;
     const int  ERROR_ACCESS_DENIED   = 5;
@@ -136,6 +124,8 @@ internal static class IsolatedUserManager
     const uint UF_ACCOUNTDISABLE     = 0x0002;
     const uint UF_LOCKOUT            = 0x0010;
     const uint UF_DONT_EXPIRE_PASSWD = 0x10000;
+
+    private static readonly object AccountGate = new();
 
     const string UserListKey =
         @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList";
@@ -161,88 +151,72 @@ internal static class IsolatedUserManager
     {
         if (!IsManagedName(username))
             throw new InvalidOperationException(BackendText.Get("isolatedUser.notManaged", username));
-        var password = GeneratePassword();
-
-        var info = new USER_INFO_1
+        lock (AccountGate)
         {
-            usri1_name     = username,
-            usri1_password = password,
-            usri1_priv     = USER_PRIV_USER,
-            usri1_flags    = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD,
-            usri1_comment  = $"OpenStreamMS: usuario aislado de la sesión de stream '{sessionName}'. " +
-                             "Gestionado automáticamente; no modificar a mano.",
-        };
-
-        int rc = NetUserAdd(null, 1, ref info, out _);
-        switch (rc)
-        {
-            case NERR_Success:
-                Logger.Log(BackendText.Get("isolatedUser.userCreated", username, sessionName));
-                KeepPassword(username, password);
-                break;
-
-            case NERR_UserExists:
-                // La de la vez anterior, si sigue valiendo: así no se pierden las claves DPAPI.
-                if (TryGetSecret(username) is { } kept && PasswordWorks(username, kept))
+            var owned = IsolatedUserSecret.TryGet(username);
+            var sid = ResolveLocalAccountSid(username);
+            string password;
+            if (sid is not null)
+            {
+                if (owned is null || !owned.Matches(sid))
+                    throw new InvalidOperationException("Existing local account has no matching OpenStreamMS ownership record. Manual review required.");
+                password = owned.Password;
+                // Never reset a password based on a name, a failed authentication or a policy error.
+                RequirePasswordIdentity(username, password, sid);
+                Logger.Log(BackendText.Get("isolatedUser.passwordKept", username));
+            }
+            else
+            {
+                if (owned is not null)
+                    throw new InvalidOperationException("The recorded dedicated account is missing. Manual review required before recreating it.");
+                password = GeneratePassword();
+                var info = new USER_INFO_1
                 {
-                    password = kept;
-                    Logger.Log(BackendText.Get("isolatedUser.passwordKept", username));
-                    break;
-                }
-                var reset = new USER_INFO_1003 { usri1003_password = password };
-                int rcSet = NetUserSetInfo(null, username, 1003, ref reset, out _);
-                if (rcSet != NERR_Success)
-                    throw new InvalidOperationException(
-                        BackendText.Get("isolatedUser.passwordRotationFailed", username, rcSet));
-                Logger.Log(BackendText.Get("isolatedUser.passwordRotated", username));
-                KeepPassword(username, password);
-                break;
-
-            default:
-                throw new InvalidOperationException(
-                    BackendText.Get("isolatedUser.netUserAddFailed", username, rc));
+                    usri1_name = username,
+                    usri1_password = password,
+                    usri1_priv = USER_PRIV_USER,
+                    usri1_flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD,
+                    usri1_comment = $"OpenStreamMS: usuario aislado de la sesión de stream '{sessionName}'."
+                };
+                int rc = NetUserAdd(null, 1, ref info, out _);
+                if (rc != NERR_Success)
+                    throw new InvalidOperationException(BackendText.Get("isolatedUser.netUserAddFailed", username, rc));
+                sid = ResolveLocalAccountSid(username) ??
+                    throw new InvalidOperationException("Could not resolve the newly created account SID.");
+                RequirePasswordIdentity(username, password, sid);
+                IsolatedUserSecret.Store(username, sid, password); // Failure must stop provisioning.
+                Logger.Log(BackendText.Get("isolatedUser.userCreated", username, sessionName));
+            }
+            // No local rights, profile or login-screen changes before ownership is established.
+            RequireOwnedAccount(username);
+            AddToLocalGroup(username, WellKnownSidType.BuiltinUsersSid, required: true);
+            if (!AddToLocalGroup(username, WellKnownSidType.BuiltinRemoteDesktopUsersSid, required: false))
+                GrantRemoteLogonRight(username);
+            HideFromLoginScreen(username);
+            RemoveLegacySteamDeny(username);
+            return new IsolatedCredentials(username, password);
         }
-
-        // NetUserAdd NO añade a ningún grupo: sin Users no hay logon interactivo,
-        // sin Remote Desktop Users termsrv rechaza la conexión de FreeRDP.
-        AddToLocalGroup(username, WellKnownSidType.BuiltinUsersSid, required: true);
-        if (!AddToLocalGroup(username, WellKnownSidType.BuiltinRemoteDesktopUsersSid, required: false))
-            GrantRemoteLogonRight(username);
-        HideFromLoginScreen(username);
-        RemoveLegacySteamDeny(username);
-
-        return new IsolatedCredentials(username, password);
     }
 
-    static string? TryGetSecret(string username)
+    internal static SecurityIdentifier RequireOwnedAccount(string username)
     {
-        try { return IsolatedUserSecret.TryGet(username); }
-        catch (Exception ex)
+        var sid = IsManagedName(username) ? ResolveLocalAccountSid(username) : null;
+        if (sid is null || IsolatedUserSecret.TryGet(username) is not { } record || !record.Matches(sid))
+            throw new InvalidOperationException("The local account is not bound to an OpenStreamMS ownership record.");
+        return sid;
+    }
+
+    static void RequirePasswordIdentity(string username, string password, SecurityIdentifier expectedSid)
+    {
+        if (!LogonUser(username, ".", password, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, out var token))
+            throw new InvalidOperationException("Could not authenticate the dedicated local account; password was not reset.");
+        try
         {
-            Logger.Warning(BackendText.Get("isolatedUser.passwordStoreFailed", username, ex.Message));
-            return null;
+            using var identity = new WindowsIdentity(token);
+            if (!expectedSid.Equals(identity.User) || !expectedSid.Equals(ResolveLocalAccountSid(username)))
+                throw new InvalidOperationException("Dedicated account identity changed during authentication.");
         }
-    }
-
-    static void KeepPassword(string username, string password)
-    {
-        try { IsolatedUserSecret.Store(username, password); }
-        catch (Exception ex) { Logger.Warning(BackendText.Get("isolatedUser.passwordStoreFailed", username, ex.Message)); }
-    }
-
-    /// <summary>
-    /// La contraseña sigue siendo la de la cuenta. Inicio de sesión de red: no crea perfil ni
-    /// sesión. Solo "usuario o contraseña incorrectos" cuenta como no válida; otro error (por
-    /// ejemplo, que la directiva no permita ese tipo de inicio) ya implica que era correcta.
-    /// </summary>
-    static bool PasswordWorks(string username, string password)
-    {
-        if (LogonUser(username, ".", password, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, out var token))
-        {
-            CloseHandle(token);
-            return true;
-        }
-        return Marshal.GetLastWin32Error() != ERROR_LOGON_FAILURE;
+        finally { CloseHandle(token); }
     }
 
     /// <summary>
@@ -252,11 +226,16 @@ internal static class IsolatedUserManager
     /// </summary>
     internal static bool TryDeleteProfile(string username, out string? error)
     {
-        error = null;
-        var sid = TryGetSid(username);
-        if (sid is null)
-            return true; // el usuario no existe → no hay perfil que borrar
-        return TryDeleteProfileBySid(sid, out error);
+        lock (AccountGate)
+        {
+            error = null;
+            if (ResolveLocalAccountSid(username) is null) return true;
+            var sid = RequireOwnedAccount(username);
+            RdpSessionCreator.RequireNoLocalAccountSessions(username);
+            if (!sid.Equals(RequireOwnedAccount(username)))
+                throw new InvalidOperationException("Dedicated account identity changed before profile deletion.");
+            return TryDeleteProfileBySid(sid.Value, out error);
+        }
     }
 
     /// <summary>
@@ -280,29 +259,6 @@ internal static class IsolatedUserManager
     }
 
     /// <summary>
-    /// Borrado de perfil con reintentos en segundo plano. profsvc tarda unos segundos
-    /// en descargar el hive tras el logoff, así que el primer intento suele fallar
-    /// con ACCESS_DENIED. Backoff incremental: 2+4+6+8+10+12 s (~42 s máx).
-    /// </summary>
-    internal static async Task DeleteProfileWithRetryAsync(string username, string sessionName)
-    {
-        for (int attempt = 1; attempt <= 6; attempt++)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(attempt * 2));
-
-            if (TryDeleteProfile(username, out var error))
-            {
-                Logger.Log(BackendText.Get("isolatedUser.profileDeleted", username, sessionName));
-                return;
-            }
-
-            Logger.Log(BackendText.Get("isolatedUser.profileNotReleased", username, error, attempt));
-        }
-
-        Logger.Warning(BackendText.Get("isolatedUser.profileDeleteFailed", username));
-    }
-
-    /// <summary>
     /// Elimina por completo el usuario aislado: perfil, cuenta local y entrada
     /// de ocultación del login. Para usar al borrar la sesión de stream.
     /// </summary>
@@ -310,75 +266,35 @@ internal static class IsolatedUserManager
     {
         if (!IsManagedName(username))
             throw new InvalidOperationException(BackendText.Get("isolatedUser.notManaged", username));
-
-        // Nunca borrar la cuenta con su sesión de Windows viva: la sesión queda huérfana y a
-        // medio cerrar, y Terminal Services (y el apagado del equipo) se bloquean esperándola.
-        foreach (var live in RdpSessionCreator.FindUserSessions(username))
+        lock (AccountGate)
         {
-            if (RdpSessionCreator.LogoffAndWait(live, TimeSpan.FromSeconds(30))) continue;
-            Logger.Warning(BackendText.Get("isolatedUser.sessionOpen", username, live));
-            return;
-        }
+            if (ResolveLocalAccountSid(username) is null) return;
+            var sid = RequireOwnedAccount(username);
+            RdpSessionCreator.LogoffLocalAccountSessions(username, sid);
+            if (!sid.Equals(RequireOwnedAccount(username)))
+                throw new InvalidOperationException("The dedicated Windows account changed during cleanup.");
+            if (!TryDeleteProfileBySid(sid.Value, out var error))
+                throw new InvalidOperationException($"Dedicated profile cleanup failed; account retained: {error}");
 
-        var sid = TryGetSid(username);
-        bool profileGone = TryDeleteProfile(username, out var error);
-
-        RemoveLegacySteamDeny(username);   // antes de borrar la cuenta: hace falta su SID
-
-        // Derechos dados a la cuenta (inicio de sesión remoto en Home, apagar): sin esto
-        // quedarían en la directiva local con un SID que ya no existe.
-        if (sid is not null)
-        {
-            try
-            {
-                var sidObj = new SecurityIdentifier(sid);
-                using (var policy = LsaPolicy.Open()) policy.RemoveAll(sidObj);
-                SetWinStationAccess(sidObj, grant: false);
-            }
-            catch (Exception ex) { Logger.Warning(BackendText.Get("isolatedUser.errorRemovingRights", username, ex.Message)); }
-        }
-
-        int rc = NetUserDel(null, username);
-        if (rc == NERR_Success)
+            RemoveLegacySteamDeny(username);
+            using (var policy = LsaPolicy.Open()) policy.RemoveAll(sid);
+            SetWinStationAccess(sid, grant: false);
+            RdpSessionCreator.RequireNoLocalAccountSessions(username);
+            if (!sid.Equals(RequireOwnedAccount(username)))
+                throw new InvalidOperationException("The dedicated Windows account changed before deletion.");
+            int rc = NetUserDel(null, username);
+            if (rc != NERR_Success)
+                throw new InvalidOperationException(BackendText.Get("isolatedUser.netUserDelFailed", username, rc));
+            UnhideFromLoginScreen(username);
+            IsolatedUserSecret.Delete(username);
             Logger.Log(BackendText.Get("isolatedUser.userDeleted", username));
-        else if (rc != NERR_UserNotFound)
-            Logger.Warning(BackendText.Get("isolatedUser.netUserDelFailed", username, rc));
-
-        UnhideFromLoginScreen(username);
-        try { IsolatedUserSecret.Delete(username); }
-        catch (Exception ex) { Logger.Warning(BackendText.Get("isolatedUser.passwordStoreFailed", username, ex.Message)); }
-
-        // Justo tras el logoff profsvc aún tiene el perfil cargado y DeleteProfile falla:
-        // antes eso dejaba la carpeta C:\Users\osms-... para siempre. Se reintenta por SID,
-        // que sigue valiendo aunque la cuenta ya no exista.
-        if (!profileGone && sid is not null)
-        {
-            Logger.Log(BackendText.Get("isolatedUser.profileStillLoaded", username, error));
-            _ = DeleteProfileBySidWithRetryAsync(sid, username);
         }
-    }
-
-    static async Task DeleteProfileBySidWithRetryAsync(string sid, string username)
-    {
-        string? error = null;
-        for (int attempt = 1; attempt <= 6; attempt++)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(attempt * 2));
-            if (TryDeleteProfileBySid(sid, out error))
-            {
-                Logger.Log(BackendText.Get("isolatedUser.profileDeleted", username));
-                return;
-            }
-        }
-        Logger.Warning(BackendText.Get("isolatedUser.profileDeleteRetryFailed", username, error ?? "unknown"));
     }
 
     // ── Usuarios y perfiles sin sesión ────────────────────────────────────────
 
     /// <summary>
-    /// Usuario dedicado o perfil que ya no usa ninguna sesión. <see cref="Key"/> lo identifica
-    /// para borrarlo: <c>user:osms-…</c> (cuenta, con o sin perfil), <c>sid:S-1-…</c> (perfil
-    /// de una cuenta ya borrada) o <c>dir:osms-…</c> (carpeta suelta en C:\Users).
+    /// Cuenta dedicada con SID registrado que ya no usa ninguna sesión.
     /// </summary>
     internal sealed record OrphanEntry(string Key, string Name, bool AccountExists,
                                        string? ProfilePath, long? SizeBytes, bool SignedIn);
@@ -388,12 +304,22 @@ internal static class IsolatedUserManager
     /// SAM sin separadores. Nada fuera de este patrón se crea, reutiliza ni borra.
     /// </summary>
     internal static bool IsManagedName(string? username) =>
-        !string.IsNullOrEmpty(username) && username.Length <= 20 &&
+        !string.IsNullOrEmpty(username) && username.Length is > 5 and <= 20 &&
         username.StartsWith("osms-", StringComparison.OrdinalIgnoreCase) &&
         username.IndexOfAny(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '@', '.', ' ']) < 0;
 
     /// <summary>Cuentas locales osms-* que existen ahora mismo.</summary>
-    internal static List<string> ListManagedAccounts()
+    internal static List<string> ListManagedAccounts() => ListReservedAccounts().Where(IsOwnedAccount).ToList();
+
+    internal static List<string> ListUnverifiedManagedAccounts() => ListReservedAccounts().Where(name => !IsOwnedAccount(name)).ToList();
+
+    private static bool IsOwnedAccount(string username)
+    {
+        var sid = ResolveLocalAccountSid(username);
+        return sid is not null && IsolatedUserSecret.TryGet(username) is { } record && record.Matches(sid);
+    }
+
+    private static List<string> ListReservedAccounts()
     {
         var names = new List<string>();
         int resume = 0, rc;
@@ -401,7 +327,8 @@ internal static class IsolatedUserManager
         {
             rc = NetUserEnum(null, 0, FILTER_NORMAL_ACCOUNT, out var buf, MAX_PREFERRED_LENGTH,
                              out int read, out _, ref resume);
-            if (rc is not (NERR_Success or ERROR_MORE_DATA)) break;
+            if (rc is not (NERR_Success or ERROR_MORE_DATA))
+                throw new InvalidOperationException($"Could not enumerate local accounts: {rc}");
             try
             {
                 for (int i = 0; i < read; i++)
@@ -449,46 +376,24 @@ internal static class IsolatedUserManager
     }
 
     /// <summary>
-    /// Usuarios dedicados sin sesión, perfiles de cuentas ya borradas y carpetas sueltas
-    /// osms-* en el directorio de perfiles. <paramref name="inUse"/>: usuarios de las sesiones.
+    /// Usuarios dedicados verificados sin sesión. <paramref name="inUse"/>: usuarios de las sesiones.
     /// </summary>
     internal static List<OrphanEntry> ListOrphans(IEnumerable<string> inUse, bool withSizes)
     {
         var used = new HashSet<string>(inUse, StringComparer.OrdinalIgnoreCase);
-        var profiles = ReadManagedProfiles();                 // SID → ruta
         var result = new List<OrphanEntry>();
-        var claimedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         foreach (var name in ListManagedAccounts())
         {
-            var sid = TryGetSid(name);
-            if (sid is not null) claimedSids.Add(sid);
             if (used.Contains(name)) continue;
-            var path = sid is not null && profiles.TryGetValue(sid, out var p) ? p : null;
+            var sid = RequireOwnedAccount(name);
+            using var profile = Registry.LocalMachine.OpenSubKey($@"{ProfileListKey}\{sid.Value}");
+            var path = profile?.GetValue("ProfileImagePath") is string raw ? Environment.ExpandEnvironmentVariables(raw) : null;
             result.Add(new OrphanEntry($"user:{name}", name, true, path,
                                        withSizes ? DirectorySize(path) : null,
                                        RdpSessionCreator.FindUserSessions(name).Count > 0));
         }
-
-        foreach (var (sid, path) in profiles)
-        {
-            if (claimedSids.Contains(sid)) continue;          // de una cuenta que existe
-            result.Add(new OrphanEntry($"sid:{sid}", Path.GetFileName(path), false, path,
-                                       withSizes ? DirectorySize(path) : null, false));
-        }
-
-        var registered = new HashSet<string>(profiles.Values, StringComparer.OrdinalIgnoreCase);
-        var profilesDir = ProfilesDirectory();
-        if (profilesDir is not null && Directory.Exists(profilesDir))
-        {
-            foreach (var dir in Directory.EnumerateDirectories(profilesDir, "osms-*"))
-            {
-                if (registered.Contains(dir)) continue;
-                var leaf = Path.GetFileName(dir);
-                result.Add(new OrphanEntry($"dir:{leaf}", leaf, false, dir,
-                                           withSizes ? DirectorySize(dir) : null, false));
-            }
-        }
+        // A folder or profile name is not proof of account ownership. Unbound
+        // remnants require manual inventory, never automatic recursive removal.
         return result;
     }
 
@@ -503,23 +408,9 @@ internal static class IsolatedUserManager
         if (entry.SignedIn)
             throw new InvalidOperationException(BackendText.Get("isolatedUser.signedIn", entry.Name));
 
-        if (key.StartsWith("user:", StringComparison.Ordinal))
-        {
-            RemoveUser(entry.Name);
-        }
-        else if (key.StartsWith("sid:", StringComparison.Ordinal))
-        {
-            if (!TryDeleteProfileBySid(key[4..], out var error))
-                throw new InvalidOperationException(BackendText.Get("isolatedUser.profileDeleteError", entry.Name, error));
-            Logger.Log(BackendText.Get("isolatedUser.profileDeleted", entry.ProfilePath));
-        }
-        else
-        {
-            // Carpeta sin perfil registrado: ruta reconstruida desde el directorio de perfiles.
-            var dir = Path.Combine(ProfilesDirectory()!, entry.Name);
-            Directory.Delete(dir, recursive: true);
-            Logger.Log(BackendText.Get("isolatedUser.orphanFolderDeleted", dir));
-        }
+        if (!entry.AccountExists || !key.StartsWith("user:", StringComparison.Ordinal))
+            throw new InvalidOperationException("Unbound profiles require manual review.");
+        RemoveUser(entry.Name);
     }
 
     /// <summary>Ruta del perfil de un usuario (null si nunca ha iniciado sesión o no existe).</summary>
@@ -531,6 +422,12 @@ internal static class IsolatedUserManager
         return key?.GetValue("ProfileImagePath") is string p ? Environment.ExpandEnvironmentVariables(p) : null;
     }
 
+    internal static SecurityIdentifier? ResolveLocalAccountSid(string username)
+    {
+        try { return (SecurityIdentifier)new NTAccount(Environment.MachineName, username).Translate(typeof(SecurityIdentifier)); }
+        catch (IdentityNotMappedException) { return null; }
+    }
+
     static string? TryGetSid(string accountName)
     {
         try { return ((SecurityIdentifier)new NTAccount(accountName).Translate(typeof(SecurityIdentifier))).Value; }
@@ -539,30 +436,6 @@ internal static class IsolatedUserManager
     }
 
     const string ProfileListKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
-
-    static string? ProfilesDirectory()
-    {
-        using var key = Registry.LocalMachine.OpenSubKey(ProfileListKey);
-        return key?.GetValue("ProfilesDirectory") is string p ? Environment.ExpandEnvironmentVariables(p) : null;
-    }
-
-    /// <summary>Perfiles registrados cuya carpeta empieza por osms- (SID → ruta).</summary>
-    static Dictionary<string, string> ReadManagedProfiles()
-    {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        using var list = Registry.LocalMachine.OpenSubKey(ProfileListKey);
-        if (list is null) return map;
-        foreach (var sid in list.GetSubKeyNames())
-        {
-            using var k = list.OpenSubKey(sid);
-            if (k?.GetValue("ProfileImagePath") is not string raw) continue;
-            if (sid.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)) continue;   // copia de un perfil dañado
-            var path = Environment.ExpandEnvironmentVariables(raw);
-            if (Path.GetFileName(path).StartsWith("osms-", StringComparison.OrdinalIgnoreCase))
-                map[sid] = path;
-        }
-        return map;
-    }
 
     /// <summary>Tamaño en bytes sin seguir uniones (Application Data, etc.). Null si falla.</summary>
     static long? DirectorySize(string? path)
@@ -673,7 +546,7 @@ internal static class IsolatedUserManager
 
         int rc = NetLocalGroupAddMembers(null, group, 3, ref member, 1);
         if (rc is not (NERR_Success or ERROR_MEMBER_IN_ALIAS))
-            Logger.Warning(BackendText.Get("isolatedUser.errorAddingToGroup", username, group, rc));
+            throw new InvalidOperationException(BackendText.Get("isolatedUser.errorAddingToGroup", username, group, rc));
         return true;
     }
 
@@ -689,7 +562,7 @@ internal static class IsolatedUserManager
         const string right = "SeRemoteInteractiveLogonRight";
         try
         {
-            var sid = (SecurityIdentifier)new NTAccount(username).Translate(typeof(SecurityIdentifier));
+            var sid = ResolveLocalAccountSid(username) ?? throw new InvalidOperationException("Local account SID unavailable.");
             using var policy = LsaPolicy.Open();
             if (!policy.Has(sid, right)) policy.Add(sid, right);
             if (policy.Has(sid, "SeDenyRemoteInteractiveLogonRight"))
@@ -807,7 +680,7 @@ internal static class IsolatedUserManager
                 RegistryRights.ReadPermissions | RegistryRights.ChangePermissions);
             if (key is null) return;   // Steam no instalado
 
-            var sid  = (SecurityIdentifier)new NTAccount(username).Translate(typeof(SecurityIdentifier));
+            var sid = ResolveLocalAccountSid(username) ?? throw new InvalidOperationException("Local account SID unavailable.");
             var rule = new RegistryAccessRule(sid, RegistryRights.QueryValues | RegistryRights.SetValue,
                 InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny);
 

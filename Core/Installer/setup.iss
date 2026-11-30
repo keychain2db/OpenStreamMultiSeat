@@ -67,18 +67,14 @@ SetupIconFile=..\..\app.ico
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "startservice"; Description: "{cm:TaskStartService}"; GroupDescription: "{cm:GroupService}"
-; RemoteIdd (pantalla de los puestos) no es una tarea: se instala siempre (ver [Run], 1b).
+; Los drivers experimentales no se instalan automáticamente.
 
 [Files]
 ; Recover with the Setup-owned helper from the protected temporary directory.
 Source: "Recovery\bin\installer\OpenStreamMS.Recovery.exe"; Flags: dontcopy
 Source: "publish\installer-files.json"; DestName: "OpenStreamMS.UpgradeInventory.json"; Flags: dontcopy
 ; Toda la salida de dotnet publish (runtime incluido)
-Source: "publish\*"; DestDir: "{app}"; Excludes: "service.config.json,\steam\osms-steamhook.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
-; El gancho de Steam lo carga steam.exe en las sesiones aisladas, que no es de {app} y sigue
-; abierto: si está en uso se cambia al reiniciar (el instalador ya pide reiniciar). Sin esto, la
-; instalación fallaba al reemplazarlo y en silencio (actualizar desde el panel) se deshacía entera.
-Source: "publish\steam\osms-steamhook.dll"; DestDir: "{app}\steam"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "publish\*"; DestDir: "{app}"; Excludes: "service.config.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; service.config.json: solo si no existe ya (no sobreescribir configuración del usuario)
 Source: "publish\service.config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 
@@ -98,6 +94,7 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--install --silent"; \
 
 ; Los paquetes RemoteIdd y OsmsPad son compilaciones de calificación independientes.
 ; No se importan certificados de prueba ni se cambia RDP-Tcp durante la instalación normal.
+
 ; 2. Iniciar el servicio (solo si el usuario marcó la tarea)
 Filename: "net.exe"; Parameters: "start ""{#AppService}"""; \
   Flags: runhidden waituntilterminated; \
@@ -120,16 +117,12 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall --silent"; \
   RunOnceId: "UninstallService"
 
 ; Respuestas a las preguntas del principio de la desinstalación (InitializeUninstall).
-Filename: "{app}\{#AppExeName}"; Parameters: "--purge-data"; \
-  Flags: runhidden waituntilterminated; \
-  RunOnceId: "PurgeData"; Check: ShouldPurgeData
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-deps"; \
   Flags: runhidden waituntilterminated; \
   RunOnceId: "RemoveDeps"; Check: ShouldRemoveDeps
 
 [UninstallDelete]
-; Logs siempre. Sesiones, puestos y configuración solo si se pidió borrar los datos
-; (CurUninstallStepChanged); si no, se conservan para una reinstalación.
+; Logs always. Generated configuration and session trees remain for reviewed cleanup.
 Type: files;     Name: "{app}\openstream*.log"
 
 [Code]
@@ -273,6 +266,8 @@ begin
   end;
 end;
 
+// An experimental provider may still be registered or loaded by TermService.
+// Do not replace/delete its files or discard its rollback record automatically.
 function HasRemoteIddInstallation(): Boolean;
 var
   Stations: TArrayOfString;
@@ -401,9 +396,8 @@ var
   RemoveDeps: Boolean;
 
 // Dos preguntas al empezar. En silencioso: /PURGEDATA y /REMOVEDEPS.
-//  - Borrar todos los datos: sesiones, puestos y configuración de {app}, y lo que OpenStreamMS
-//    deja fuera (usuarios osms- y sus perfiles, carpetas _OpenStreamMS_Stream,
-//    %ProgramData%\OpenStreamMS, registro y temporales). Si no, se conservan para reinstalar.
+//  - Borrar los datos verificados fuera de {app}. Los restos no vinculados, los
+//    perfiles ajenos y los temporales compartidos se conservan para revisión.
 //  - Quitar también ViGEmBus y HidHide (otras aplicaciones pueden usarlos). El multi-RDP no:
 //    OpenStreamMS no lo instala, así que tampoco lo quita.
 // Texto de [CustomMessages] con los %n convertidos en saltos de línea.
@@ -448,15 +442,15 @@ begin
   end
   else
   begin
-    PurgeData := MsgBox(Msg('AskPurgeData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    PurgeData := MsgBox('Attempt verified external data cleanup? This may permanently delete ' +
+      'verified dedicated accounts and their profiles (including saved applications and settings), ' +
+      'administratively controlled ProgramData and product registry data. Generated application ' +
+      'files, unverified accounts, unrelated profiles and shared temporary files are retained. ' +
+      'Uncertain ownership or failed service shutdown blocks cleanup; normal uninstallation may still continue.',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     RemoveDeps := MsgBox(Msg('AskRemoveDeps'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
   end;
   Result := True;
-end;
-
-function ShouldPurgeData(): Boolean;
-begin
-  Result := PurgeData;
 end;
 
 function ShouldRemoveDeps(): Boolean;
@@ -465,11 +459,24 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopAppProcesses(ExpandConstant('{app}'), False);
-  // Lo que generó el programa (sessions\, sessions.json, seats.json, service.config.json…)
-  // no lo instaló el setup y Inno no lo borra solo.
-  if (CurUninstallStep = usPostUninstall) and PurgeData then
-    DelTree(ExpandConstant('{app}'), True, True, True);
+    if PurgeData then
+    begin
+      if (not Exec(ExpandConstant('{app}\{#AppExeName}'), '--purge-data', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      begin
+        Log('Verified data purge failed; generated data will be retained for manual review.');
+        SuppressibleMsgBox('Verified data purge failed. Generated data will be retained for manual review.',
+          mbError, MB_OK, IDOK);
+      end;
+    end;
+    // Never recursively remove the application root: session-writable trees and
+    // unknown legacy files require a separate reviewed cleanup. Inno removes its
+    // own installed files through its normal uninstall inventory.
+  end;
 end;

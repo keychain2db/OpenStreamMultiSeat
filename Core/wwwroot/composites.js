@@ -18,6 +18,7 @@ const COMP_AREA_GRID = {
 };
 const COMP_RESOLUTIONS = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]];
 
+let compEditorGeneration = 0;
 let compEditingId = null;   // null = compuesta nueva
 let compTemplate = 'quad';
 let compSlots = [];         // id de sesión por hueco ('' = vacío)
@@ -28,11 +29,32 @@ function compEligible() {
 }
 
 function compTemplateOf(slots) {
-  const areas = (slots || []).map(s => s.area);
+  if (!Array.isArray(slots) || slots.length < 2) return null;
+  const areas = slots.map(s => s?.area);
   for (const [id, tpl] of Object.entries(COMP_TEMPLATES)) {
-    if (areas.every(a => tpl.includes(a))) return id;
+    const positions = areas.map(a => tpl.indexOf(a));
+    // El orden guardado importa: solo editar si la plantilla lo conserva.
+    if (positions.every((p, i) => p >= 0 && (i === 0 || p > positions[i - 1]))) return id;
   }
-  return 'quad';
+  return null;
+}
+
+function setCompositeResolution(c) {
+  const sel = byId('comp-res');
+  const valid = Number.isSafeInteger(c?.rdpWidth) && c.rdpWidth > 0 &&
+                Number.isSafeInteger(c?.rdpHeight) && c.rdpHeight > 0;
+  const width = valid ? c.rdpWidth : 1920;
+  const height = valid ? c.rdpHeight : 1080;
+  const resolutions = [...COMP_RESOLUTIONS];
+  if (!resolutions.some(([w, h]) => w === width && h === height))
+    resolutions.push([width, height]);
+  sel.replaceChildren(...resolutions.map(([w, h]) => {
+    const opt = document.createElement('option');
+    opt.value = `${w}x${h}`;
+    opt.textContent = `${w}×${h}`;
+    return opt;
+  }));
+  sel.value = `${width}x${height}`;
 }
 
 function openCompositeModal(id) {
@@ -45,8 +67,16 @@ function openCompositeModal(id) {
     toast(t('comp.noEligible'), true);
     return;
   }
+  const template = c ? compTemplateOf(c.composite) : 'quad';
+  if (!template) {
+    // No reconstruir una configuración que el editor no puede representar sin pérdidas.
+    toast(t('error.request'), true);
+    return;
+  }
+  ++compEditorGeneration;
+  byId('comp-submit').disabled = false;
   compEditingId = c ? c.id : null;
-  compTemplate = c ? compTemplateOf(c.composite) : 'quad';
+  compTemplate = template;
   const areas = COMP_TEMPLATES[compTemplate];
   compSlots = areas.map(a => (c?.composite || []).find(s => s.area === a)?.session || '');
   if (!c) {
@@ -58,8 +88,7 @@ function openCompositeModal(id) {
   byId('comp-title').textContent = c ? t('comp.title_edit', { name: c.name }) : t('comp.title_new');
   byId('comp-submit-label').textContent = c ? t('comp.save') : t('comp.create');
   byId('comp-name').value = c ? c.name : '';
-  byId('comp-res').value = c ? `${c.rdpWidth}x${c.rdpHeight}` : '1920x1080';
-  if (!byId('comp-res').value) byId('comp-res').value = '1920x1080';
+  setCompositeResolution(c);
   byId('comp-fps').value = c ? (c.rdpFrameRate || 60) : 60;
   byId('comp-enabled').checked = !!c?.enabled;
   byId('comp-gamepad').value = c?.gamepadType || 'ds4';
@@ -70,6 +99,8 @@ function openCompositeModal(id) {
 }
 
 function closeCompositeModal() {
+  ++compEditorGeneration;
+  byId('comp-submit').disabled = false;
   hide('comp-modal');
   compEditingId = null;
   startRefresh();
@@ -99,13 +130,14 @@ function renderCompositeEditor(input) {
     </button>`).join('');
 
   const areas = COMP_TEMPLATES[compTemplate];
+  let memberNumber = 0;
   byId('comp-grid').innerHTML = areas.map((a, i) => {
     const options = [`<option value="">${esc(t('comp.slotEmpty'))}</option>`]
       .concat(eligible.map(s => `<option value="${s.id}" ${compSlots[i] === s.id ? 'selected' : ''}>${esc(s.name)}</option>`));
     return `<div class="comp-slot${compSlots[i] ? '' : ' empty'}" style="grid-area:${COMP_AREA_GRID[a]}">
         <span class="comp-slot-n">${i + 1}</span>
         <select aria-label="${esc(t('comp.slot', { n: i + 1 }))}" onchange="setCompSlot(${i}, this.value)">${options.join('')}</select>
-        <span class="comp-slot-pad">${uiIcon('gamepad')}${esc(t('comp.pad', { n: i + 1 }))}</span>
+        ${compSlots[i] ? `<span class="comp-slot-pad">${uiIcon('gamepad')}${esc(t('comp.pad', { n: ++memberNumber }))}</span>` : ''}
       </div>`;
   }).join('');
 
@@ -121,7 +153,14 @@ function renderCompositeEditor(input) {
 
 async function submitComposite(e) {
   e?.preventDefault();
-  const fail = msg => { const box = byId('comp-error'); box.textContent = msg; box.style.display = ''; };
+  const generation = compEditorGeneration;
+  const ownsEditor = () => generation === compEditorGeneration;
+  const btn = byId('comp-submit');
+  if (btn.disabled) return;
+  const fail = msg => {
+    if (!ownsEditor()) { toast(msg, true); return; }
+    const box = byId('comp-error'); box.textContent = msg; box.style.display = '';
+  };
   const name = byId('comp-name').value.trim();
   if (!name) { fail(t('comp.needName')); byId('comp-name').focus(); return; }
   const areas = COMP_TEMPLATES[compTemplate];
@@ -138,18 +177,18 @@ async function submitComposite(e) {
     enabled: byId('comp-enabled').checked,
     gamepadType: byId('comp-gamepad').value || 'ds4',
     sunshineStreamPort: current ? current.sunshineStreamPort : 0,
-    streamProtocol: current ? current.streamProtocol : 'Both',
+    streamProtocol: 'Moonlight',
   };
-  byId('comp-submit').disabled = true;
+  btn.disabled = true;
   try {
     const res = await api(editing ? 'PUT' : 'POST', editing ? `/api/composites/${editing}` : '/api/composites', body);
     if (!res) return;
     if (!res.ok) { fail(await I18n.responseError(res)); return; }
     toast(editing ? t('comp.saved') : t('comp.created', { name }));
-    closeCompositeModal();
+    if (ownsEditor()) closeCompositeModal();
     loadSessions();
   } finally {
-    byId('comp-submit').disabled = false;
+    if (ownsEditor()) btn.disabled = false;
   }
 }
 
@@ -180,11 +219,12 @@ function compositeCardUser(c) {
 function compositeMemberChip(s) {
   if (!s.compositeOf) return '';
   const c = sessions.find(x => x.id === s.compositeOf);
-  if (!c) return '';
-  const i = (c.composite || []).findIndex(slot => slot.session === s.id);
-  const slot = c.composite[i];
-  const map = (c.composite || []).map(x =>
+  if (!c || !Array.isArray(c.composite)) return '';
+  const i = c.composite.findIndex(slot => slot.session === s.id);
+  // No mostrar un hueco ni afirmar que el stream está en pausa sin confirmar la pertenencia.
+  if (i < 0) return '';
+  const map = c.composite.map(x =>
     `<i class="${x.session === s.id ? 'own' : 'used'}" style="grid-area:${COMP_AREA_GRID[x.area] || ''}"></i>`).join('');
   return `<span class="chip chip-mosaic active" title="${esc(t('comp.memberChip_title', { n: i + 1, name: c.name }))}">` +
-         `<span class="mosaic-map comp-map" aria-hidden="true">${slot ? map : ''}</span>${esc(t('comp.memberChip', { name: c.name }))}</span>`;
+         `<span class="mosaic-map comp-map" aria-hidden="true">${map}</span>${esc(t('comp.memberChip', { name: c.name }))}</span>`;
 }

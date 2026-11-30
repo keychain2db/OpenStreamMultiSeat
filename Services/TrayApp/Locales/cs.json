@@ -19,9 +19,6 @@
   "state.Error": "Chyba",
   "pair.title": "Požadavek na spárování",
   "pair.body": "{0} se chce spárovat s „{1}“. Kliknutím zadejte PIN.",
-  "pair.tvNamed": "Televizor {0}",
-  "pair.tvAt": "A TV na {0}",
   "pair.deviceAt": "A zařízení na {0}",
-  "pair.tv": "TV s Moonlight WebRTC",
   "pair.device": "A Moonlight zařízení"
 }

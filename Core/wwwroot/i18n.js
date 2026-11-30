@@ -51,15 +51,21 @@
     return DEFAULT_LANG;
   }
 
-  function validate(table) {
+  function validate(table, lang) {
     if (!table || Array.isArray(table) || typeof table !== 'object') throw new Error('Invalid dictionary');
     for (const [key, value] of Object.entries(table)) {
-      if (!key || typeof value !== 'string') throw new Error('Invalid translation');
+      if (!key || typeof value !== 'string' || !value.trim()) throw new Error('Invalid translation');
       // Existing markup uses only these formatting tags, with no attributes.
       const markup = value.match(/<[^>]*>/g) || [];
       if (markup.some(tag => !/^<\/?(?:strong|code|b|em|br)\s*\/?\s*>$/i.test(tag))) {
         throw new Error('Unsafe translation markup');
       }
+    }
+    // Only the default catalog must stand on its own. Regional and other
+    // translations may be partial and inherit the English fallback.
+    if (lang === DEFAULT_LANG && !['doc.indexTitle', 'doc.loginTitle', 'doc.setupTitle',
+      'login.welcome', 'toast.translationUnavailable', 'toast.languageLoadError'].every(key => Object.hasOwn(table, key))) {
+      throw new Error('Incomplete default dictionary');
     }
     return table;
   }
@@ -69,11 +75,22 @@
     if (pending.has(lang)) return pending.get(lang);
     const request = (async () => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
+      let timer;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Dictionary request timed out'));
+        }, 8000);
+      });
       try {
-        const response = await fetch(new URL(lang + '.json', baseUrl), { signal: controller.signal, credentials: 'same-origin' });
-        if (!response.ok) throw new Error('Dictionary HTTP ' + response.status);
-        const table = validate(await response.json());
+        const download = (async () => {
+          const response = await fetch(new URL(lang + '.json', baseUrl), { signal: controller.signal, credentials: 'same-origin' });
+          if (!response.ok) throw new Error('Dictionary HTTP ' + response.status);
+          return validate(await response.json(), lang);
+        })();
+        // Only the winner may publish a catalog. A late body must not replace
+        // a retry, even if the underlying request ignores cancellation.
+        const table = await Promise.race([download, deadline]);
         tables.set(lang, table);
         return table;
       } finally { clearTimeout(timer); }
@@ -82,7 +99,6 @@
     try { return await request; } finally { pending.delete(lang); }
   }
 
-  const own = (table, key) => table && Object.hasOwn(table, key) ? table[key] : undefined;
   const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
   const I18n = {
@@ -92,7 +108,7 @@
       const value = lookup(this.lang, key);
       if (value === undefined) {
         console.warn('Missing translation:', key);
-        return initialized ? (own(tables.get(this.lang), 'toast.translationUnavailable') || 'Translation unavailable.') : '';
+        return initialized ? (lookup(this.lang, 'toast.translationUnavailable') || 'Translation unavailable.') : '';
       }
       // Single pass: a parameter containing {another} is never interpolated again.
       return value.replace(/\{(\w+)\}/g, (token, name) => params && Object.hasOwn(params, name) ? String(params[name]) : token);
@@ -151,7 +167,9 @@
     : Promise.resolve();
   I18n.ready = (async () => {
     const requested = I18n.lang;
-    const selected = loadSelected(requested).then(() => true, () => false);
+    const selected = load(requested).then(() => true, () => false);
+    const parent = PARENTS[requested];
+    const fallback = parent ? load(parent).then(() => parent, () => DEFAULT_LANG) : Promise.resolve(DEFAULT_LANG);
     try { await load(DEFAULT_LANG); }
     catch (error) {
       await domReady;
@@ -167,7 +185,8 @@
       console.error('Translation initialization failed', error);
       return false;
     }
-    I18n.lang = await selected ? requested : DEFAULT_LANG;
+    const [selectedLoaded, fallbackLang] = await Promise.all([selected, fallback]);
+    I18n.lang = selectedLoaded ? requested : fallbackLang;
     await domReady;
     const sel = document.getElementById('lang-select');
     if (sel) {

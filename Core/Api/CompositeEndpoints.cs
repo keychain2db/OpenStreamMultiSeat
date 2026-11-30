@@ -29,7 +29,7 @@ public record CompositeRequest(
     int FrameRate = 60,
     bool Enabled = false,
     int SunshineStreamPort = 0,
-    StreamProtocol StreamProtocol = StreamProtocol.Both,
+    StreamProtocol StreamProtocol = StreamProtocol.Moonlight,
     string? GamepadType = null);
 
 /// <summary>Plantilla de huecos que ofrece el panel.</summary>

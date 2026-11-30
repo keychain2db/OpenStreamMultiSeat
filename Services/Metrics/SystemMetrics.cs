@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using OpenStreamMS.Core.Api;
-using Timer = System.Threading.Timer;
 
 namespace OpenStreamMS.Services.Metrics;
 
@@ -24,57 +23,50 @@ public sealed record SessionMetricsDto(double? Cpu, double? Gpu, double? GpuEnco
                                        string? Encoder, string? EncoderFamily, bool Software, bool EncoderActive);
 
 /// <summary>
-/// Muestrea cada 2 s CPU, GPU y memoria, pero solo mientras alguien consulta <c>/api/metrics</c>
-/// (panel abierto y visible): a los 20 s sin consultas se para. El panel se abre en el mismo PC
+/// Muestrea CPU, GPU y memoria con una pausa de 2 s entre muestras, solo mientras alguien consulta <c>/api/metrics</c>
+/// (panel abierto y visible): tras 20 s sin consultas se para en el siguiente turno. El panel se abre en el mismo PC
 /// que codifica el vídeo, así que no se gasta nada si nadie mira.
 /// </summary>
-public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
+public sealed class SystemMetrics : IDisposable
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan IdleStop = TimeSpan.FromSeconds(20);
-
+    private readonly StreamSessionService sessions;
+    private readonly MetricsSamplingLoop _sampling;
     private readonly object _lock = new();
-    private Timer? _timer;
-    private DateTime _lastRequest;
     private MetricsDto _last = new(null, null, null, 0, 0, []);
 
     private readonly Pdh _pdh = new();
     private readonly Dictionary<int, (DateTime Start, TimeSpan Cpu)> _procCpu = [];
-    private DateTime _lastSample;
+    private long? _lastSample;
     private readonly Dictionary<Guid, (long Size, DateTime Write, EncoderInfo Info)> _encoders = [];
+
+    public SystemMetrics(StreamSessionService sessions)
+    {
+        this.sessions = sessions;
+        _sampling = new MetricsSamplingLoop(Sample, ResetSampling);
+    }
 
     /// <summary>Últimos valores; arranca el muestreo si estaba parado.</summary>
     public MetricsDto Get()
     {
-        lock (_lock)
-        {
-            _lastRequest = DateTime.UtcNow;
-            if (_timer is null)
-            {
-                _timer = new Timer(_ => Sample(), null, TimeSpan.Zero, Interval);
-                Logger.Log("[Metrics] Muestreo de uso iniciado (panel abierto).");
-            }
-            return _last;
-        }
+        if (_sampling.Request())
+            Logger.Log("[Metrics] Muestreo de uso iniciado (panel abierto).");
+        lock (_lock) return _last;
+    }
+
+    private void ResetSampling()
+    {
+        _procCpu.Clear();
+        _encoders.Clear();
+        _lastSample = null;
+        Logger.Log("[Metrics] Muestreo de uso parado (nadie mira el panel).");
     }
 
     private void Sample()
     {
-        lock (_lock)
-        {
-            if (DateTime.UtcNow - _lastRequest > IdleStop)
-            {
-                _timer?.Dispose();
-                _timer = null;
-                _procCpu.Clear();
-                Logger.Log("[Metrics] Muestreo de uso parado (nadie mira el panel).");
-                return;
-            }
-        }
         try
         {
-            var now = DateTime.UtcNow;
-            double elapsed = _lastSample == default ? 0 : (now - _lastSample).TotalMilliseconds;
+            var now = Stopwatch.GetTimestamp();
+            double elapsed = _lastSample is { } previous ? Stopwatch.GetElapsedTime(previous, now).TotalMilliseconds : 0;
             _lastSample = now;
 
             // Procesos: CPU (diferencia de tiempo de CPU) y sesión de Windows de cada uno.
@@ -104,13 +96,17 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
             foreach (var pid in _procCpu.Keys.Where(k => !seen.Contains(k)).ToList()) _procCpu.Remove(pid);
 
             // GPU: motores por proceso (pid_N_..._eng_M_engtype_X).
-            var engines = _pdh.GpuEngines();
+            // One PDH collection per sample, even when only one counter exists.
+            bool collected = _pdh.Collect();
+            var engines = collected ? _pdh.GpuEngines() : null;
             double? Engine(Func<string, bool> type, Func<int, bool> pidFilter)
             {
                 if (engines is null) return null;
-                var perEngine = engines.Where(e => type(e.Type) && pidFilter(e.Pid))
-                                       .GroupBy(e => e.Engine).Select(g => g.Sum(e => e.Value));
-                return Math.Min(100, perEngine.DefaultIfEmpty(0).Max());
+                var matching = engines.Where(e => type(e.Type) && pidFilter(e.Pid));
+                // Do not report an invalid reading as zero or let it cancel a valid reading.
+                if (matching.Any(e => !double.IsFinite(e.Value) || e.Value < 0)) return null;
+                var perEngine = matching.GroupBy(e => e.Engine).Select(g => g.Sum(e => e.Value));
+                return perEngine.DefaultIfEmpty(0).Max();
             }
 
             var result = new Dictionary<Guid, SessionMetricsDto>();
@@ -122,15 +118,19 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
                 bool InSession(int pid) => pidSession.TryGetValue(pid, out var sid) && sid == winSession;
                 var enc = Encoder(s.Id);
                 result[s.Id] = new SessionMetricsDto(
-                    elapsed > 0 ? Round(Math.Min(100, cpuBySession.GetValueOrDefault(winSession))) : null,
-                    Round(Engine(Is3D, InSession)),
-                    Round(Engine(IsEncode, InSession)),
+                    elapsed > 0 ? NormalizeUtilization(cpuBySession.GetValueOrDefault(winSession)) : null,
+                    NormalizeUtilization(Engine(Is3D, InSession)),
+                    NormalizeUtilization(Engine(IsEncode, InSession)),
                     enc.Name, enc.Family, enc.Software, enc.Active);
             }
 
+            // Only retain encoder metadata for sessions represented in this sample.
+            foreach (var id in _encoders.Keys.Where(id => !result.ContainsKey(id)).ToList())
+                _encoders.Remove(id);
+
             var mem = Memory();
-            var dto = new MetricsDto(Round(_pdh.CpuTotal()), Round(Engine(Is3D, _ => true)),
-                                     Round(Engine(IsEncode, _ => true)), mem.Used, mem.Total, result);
+            var dto = new MetricsDto(collected ? NormalizeUtilization(_pdh.CpuTotal()) : null, NormalizeUtilization(Engine(Is3D, _ => true)),
+                                     NormalizeUtilization(Engine(IsEncode, _ => true)), mem.Used, mem.Total, result);
             lock (_lock) _last = dto;
         }
         catch (Exception ex)
@@ -145,11 +145,15 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
         type.Contains("Encode", StringComparison.OrdinalIgnoreCase) ||
         type.StartsWith("Video Codec", StringComparison.OrdinalIgnoreCase);
 
-    private static double? Round(double? v) => v is { } x ? Math.Round(x, 1) : null;
+    // Keep the DTO within the dashboard's utilization contract. Finite over-range
+    // readings retain the existing 100% cap; negative and non-finite readings are unavailable.
+    internal static double? NormalizeUtilization(double? value) =>
+        value is { } v && double.IsFinite(v) && v >= 0 ? Math.Round(Math.Min(100, v), 1) : null;
 
     // ── Encoder de Sunshine (de su log) ───────────────────────────────────────
 
     private sealed record EncoderInfo(string? Name, string? Family, bool Software, bool Active);
+    internal const int EncoderLogTailBytes = 256 * 1024;
 
     private static readonly Regex FoundRx  = new(@"Found (?:H\.264|HEVC|AV1) encoder: (\S+) \[(\w+)\]", RegexOptions.Compiled);
     private static readonly Regex CreateRx = new(@"Creating encoder \[(\S+)\]", RegexOptions.Compiled);
@@ -161,20 +165,22 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
     private EncoderInfo Encoder(Guid sessionId)
     {
         var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sessions", sessionId.ToString(),
-                                "Sunshine", "config", "sunshine.log");
+                                "Apollo", "config", "sunshine.log");
         try
         {
             var fi = new FileInfo(path);
-            if (!fi.Exists) return new(null, null, false, false);
+            if (!fi.Exists)
+            {
+                _encoders.Remove(sessionId);
+                return new(null, null, false, false);
+            }
             if (_encoders.TryGetValue(sessionId, out var c) && c.Size == fi.Length && c.Write == fi.LastWriteTimeUtc)
                 return c.Info;
 
             string text;
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                fs.Seek(Math.Max(0, fs.Length - 256 * 1024), SeekOrigin.Begin);
-                using var sr = new StreamReader(fs);
-                text = sr.ReadToEnd();
+                text = ReadEncoderLogTail(fs);
             }
 
             string? name = null, family = null;
@@ -191,7 +197,26 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
             _encoders[sessionId] = (fi.Length, fi.LastWriteTimeUtc, info);
             return info;
         }
-        catch { return new(null, null, false, false); }
+        catch
+        {
+            _encoders.Remove(sessionId);
+            return new(null, null, false, false);
+        }
+    }
+
+    // Capture the length once: appends during sampling belong to a later sample.
+    // Bound both the input buffer and decoding, even if the file keeps growing.
+    internal static string ReadEncoderLogTail(Stream stream)
+    {
+        long length = stream.Length;
+        int count = (int)Math.Min(length, EncoderLogTailBytes);
+        if (count == 0) return "";
+        stream.Seek(length - count, SeekOrigin.Begin);
+        var bytes = new byte[count];
+        int read = stream.ReadAtLeast(bytes, count, throwOnEndOfStream: false);
+        // Keep the previous StreamReader encoding/BOM behavior on the bounded snapshot.
+        using var reader = new StreamReader(new MemoryStream(bytes, 0, read, writable: false));
+        return reader.ReadToEnd();
     }
 
     private static string? FamilyOf(string name) =>
@@ -216,17 +241,33 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
     {
         var m = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
         if (!GlobalMemoryStatusEx(ref m)) return (0, 0);
+        return NormalizeMemory(m.ullTotalPhys, m.ullAvailPhys);
+    }
+
+    internal static (double Used, double Total) NormalizeMemory(ulong total, ulong available)
+    {
+        if (available > total) return (0, 0);
         const double gb = 1024d * 1024 * 1024;
-        return (Math.Round((m.ullTotalPhys - m.ullAvailPhys) / gb, 1), Math.Round(m.ullTotalPhys / gb, 1));
+        return (Math.Round((total - available) / gb, 1), Math.Round(total / gb, 1));
     }
 
     public void Dispose()
     {
-        _timer?.Dispose();
-        _pdh.Dispose();
+        _sampling.Dispose();
+        lock (_lock) _pdh.Dispose();
     }
 
     // ── Contadores de rendimiento (PDH) ───────────────────────────────────────
+
+    // A diagnostic sample must not require an unbounded native allocation.
+    internal const uint MaxGpuCounterBufferBytes = 16 * 1024 * 1024;
+
+    internal static bool IsGpuCounterBufferSizeValid(uint size, int itemSize) =>
+        itemSize > 0 && size >= (uint)itemSize && size <= MaxGpuCounterBufferBytes;
+
+    internal static bool IsGpuCounterArrayValid(uint allocated, uint used, uint count, int itemSize) =>
+        IsGpuCounterBufferSizeValid(allocated, itemSize) && used <= allocated &&
+        count <= used / (uint)itemSize;
 
     private sealed record GpuEngineSample(int Pid, string Engine, string Type, double Value);
 
@@ -253,7 +294,7 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
         private static readonly Regex EngineRx = new(@"^pid_(\d+)_luid_(\w+)_(\w+)_phys_(\d+)_eng_(\d+)_engtype_(.+)$", RegexOptions.Compiled);
 
         private IntPtr _query, _cpu, _gpu;
-        private bool _ok, _collected;
+        private bool _ok;
 
         public Pdh()
         {
@@ -275,35 +316,35 @@ public sealed class SystemMetrics(StreamSessionService sessions) : IDisposable
             }
         }
 
-        private void Collect()
-        {
-            if (_collected) return;
-            PdhCollectQueryData(_query);
-            _collected = true;
-        }
+        // Read both counters from this collection only; a failed collection
+        // must not expose previously formatted data as a fresh sample.
+        public bool Collect() => _ok && (_cpu != IntPtr.Zero || _gpu != IntPtr.Zero) &&
+                                 PdhCollectQueryData(_query) == 0;
 
         public double? CpuTotal()
         {
             if (!_ok || _cpu == IntPtr.Zero) return null;
-            Collect();
-            _collected = false;   // la siguiente lectura (en el próximo muestreo) vuelve a recoger
             if (PdhGetFormattedCounterValue(_cpu, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, out _, out var v) != 0) return null;
-            return v.CStatus is PDH_CSTATUS_VALID_DATA or PDH_CSTATUS_NEW_DATA ? Math.Min(100, v.Value) : null;
+            return v.CStatus is PDH_CSTATUS_VALID_DATA or PDH_CSTATUS_NEW_DATA ? v.Value : null;
         }
 
         public List<GpuEngineSample>? GpuEngines()
         {
             if (!_ok || _gpu == IntPtr.Zero) return null;
-            Collect();
             uint size = 0;
             uint rc = PdhGetFormattedCounterArrayW(_gpu, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, ref size, out _, IntPtr.Zero);
-            if (rc != PDH_MORE_DATA || size == 0) return [];
-            var buf = Marshal.AllocHGlobal((int)size);
+            if (rc == 0 && size == 0) return [];
+            int itemSize = Marshal.SizeOf<FmtItem>();
+            if (rc != PDH_MORE_DATA || !IsGpuCounterBufferSizeValid(size, itemSize)) return null;
+            uint allocated = size;
+            var buf = Marshal.AllocHGlobal((int)allocated);
             try
             {
-                if (PdhGetFormattedCounterArrayW(_gpu, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, ref size, out var count, buf) != 0) return [];
+                // A failed second call is retried by the next sampling cycle, not
+                // by reallocating from an unreliable returned size.
+                if (PdhGetFormattedCounterArrayW(_gpu, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, ref size, out var count, buf) != 0 ||
+                    !IsGpuCounterArrayValid(allocated, size, count, itemSize)) return null;
                 var list = new List<GpuEngineSample>((int)count);
-                int itemSize = Marshal.SizeOf<FmtItem>();
                 for (int i = 0; i < count; i++)
                 {
                     var item = Marshal.PtrToStructure<FmtItem>(buf + i * itemSize);

@@ -3,12 +3,44 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const cp = require('node:child_process');
+const { readHistoricalLocalization } = require('./historical-localization.cjs');
+const crypto = require('node:crypto');
 const root = path.resolve(__dirname, '..');
 const web = path.join(root, 'Core/wwwroot');
 const loader = fs.readFileSync(path.join(web, 'i18n.js'), 'utf8');
 const catalogs = Object.fromEntries(fs.readdirSync(path.join(web, 'locales')).filter(f => f.endsWith('.json')).map(file => [file.slice(0, -5), JSON.parse(fs.readFileSync(path.join(web, 'locales', file), 'utf8'))]));
 const placeholders = value => [...value.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
+
+// These display strings refer to the integrated Apollo backend. Reverse only
+// the intentional product-name substitution for the historical value checks.
+const apolloBrandKeys = new Set([
+  'power.description', 'btn.sunshine', 'btn.sunshine_title', 'btn.sunshine_disabled_title',
+  'btn.panel_title', 'new.vddLabel', 'kind.localHint', 'new.advTitle', 'new.panelUserLabel',
+  'new.panelPassLabel', 'new.panelHint', 'new.rotateCredsLabel_html', 'about.description_html',
+  'about.feat1.desc', 'vigem.description', 'sunmgr.title', 'sunmgr.err.credentials_rotated',
+  'sunmgr.err.credentials_mismatch', 'sunmgr.err.session_not_running', 'sunmgr.err.proxy_error',
+  'sunmgr.notRunning', 'ux.vddLabel_html', 'ux.advSummary', 'ux.advSunshine', 'ux.originLabel',
+  'settings.logHint', 'settings.diagHint', 'ux.phase.sunshine', 'ux.onb.step2Hint', 'guide.session.p2t',
+  'metrics.encoderFound', 'metrics.software'
+]);
+const historicalValue = (key, value) => apolloBrandKeys.has(key) ? value.replaceAll('Apollo', 'Sunshine') : value;
+
+test('Apollo backend branding preserves compatibility identifiers and Sunshine attribution', () => {
+  for (const [lang, table] of Object.entries(catalogs)) {
+    for (const [key, value] of Object.entries(table)) {
+      assert.ok(!value.includes('Sunshine'), lang + ':' + key);
+    }
+    assert.match(table['metrics.encoderFound'], /Apollo/, lang);
+    assert.match(table['metrics.software'], /Apollo/, lang);
+    assert.match(table['new.exeLabel'], /sunshine\.exe/, lang);
+    assert.match(table['ux.advNameHint_html'], /<code>sunshine_name<\/code>/, lang);
+  }
+  const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
+  assert.match(html, /https:\/\/github\.com\/ClassicOldSong\/Apollo/);
+  assert.match(html, /https:\/\/github\.com\/LizardByte\/Sunshine/);
+  assert.match(html, /id="sunmgr-title">Apollo<\/h3>/);
+  assert.match(html, /data-i18n="new.exeLabel">[^<]*sunshine\.exe/);
+});
 
 test('all dictionaries have exactly the English keys and placeholders', () => {
   const expected = JSON.parse(fs.readFileSync(path.join(root, 'Core/Localization/locales.json'), 'utf8')).locales;
@@ -38,7 +70,7 @@ test('HTML translations contain balanced formatting tags without attributes', ()
 });
 
 test('all original effective translations survive extraction unchanged', () => {
-  const original = cp.execFileSync('git', ['show', '79a032e5d00efb37bb53a71991408acbd94c3a11:Core/wwwroot/i18n.js'], { cwd: root, encoding: 'utf8' });
+  const original = readHistoricalLocalization(process.env.I18N_HISTORY_ROOT || root);
   const context = vm.createContext({});
   vm.runInContext(original.slice(0, original.indexOf('const SUPPORTED')) + '\nglobalThis.catalogs = MESSAGES;', context);
   // Textos cambiados a propósito después de la extracción: asmtron se quitó, y después OpenStreamMS
@@ -50,8 +82,23 @@ test('all original effective translations survive extraction unchanged', () => {
     // Los usuarios conservados ya no solo se reutilizan al crear: también al editar una sesión.
     'orphans.intro',
     // Los drivers dicen claramente que hay que reiniciar Windows (643b143).
-    'vigem.rebootRequired']);
-  for (const [lang, table] of Object.entries(context.catalogs)) for (const [key, value] of Object.entries(table)) if (!changed.has(key)) assert.equal(catalogs[lang][key], value, lang + ':' + key);
+    'vigem.rebootRequired',
+    // Apollo has one supported streaming protocol; retire obsolete controls and update native client guidance.
+    'card.seatInUseExclusive', 'guide.session.p3', 'proto.both', 'proto.hint', 'proto.label', 'proto.mediaHint', 'proto.mediaLabel', 'proto.unsupported', 'proto.webrtcPortHint', 'proto.webrtcPortLabel', 'seat.exclusive', 'ux.clients.detail', 'ux.connect.webrtc', 'ux.connect.webrtcHow', 'ux.err.port', 'ux.protoHint', 'ux.protoLabel', 'ux.protoMoonlight', 'ux.protoWebrtc']);
+  for (const [lang, table] of Object.entries(context.catalogs)) for (const [key, value] of Object.entries(table)) if (!changed.has(key)) assert.equal(historicalValue(key, catalogs[lang][key]), value, lang + ':' + key);
+});
+
+// The reconstructed import is post-extraction. The checked-in digest fixture
+// also works in source archives and does not replace the historical test above.
+test('all imported locale values survive except intentional Apollo migration keys', () => {
+  const fixture = require('./fixtures/imported-locale-values.json');
+  assert.deepEqual(Object.keys(catalogs).sort(), Object.keys(fixture.hashes).sort());
+  for (const [lang, table] of Object.entries(catalogs)) {
+    for (const key of fixture.keys) assert.ok(Object.hasOwn(table, key), lang + ':' + key);
+    const digest = crypto.createHash('sha256')
+      .update(JSON.stringify(fixture.keys.map(key => [key, historicalValue(key, table[key])]))).digest('hex');
+    assert.equal(digest, fixture.hashes[lang], lang + ': imported translation values');
+  }
 });
 
 test('every static HTML and JS translation reference exists', () => {
@@ -65,7 +112,7 @@ test('every static HTML and JS translation reference exists', () => {
 
 // A deliberately small DOM adapter exercises the actual loader without a browser
 // dependency. Browser/layout checks live in i18n-browser.cjs.
-function environment({ language = 'en', stored, fail = [], delay = {}, tables = catalogs, storageError = false } = {}) {
+function environment({ language = 'en', stored, fail = [], delay = {}, tables = catalogs, storageError = false, fetchOverride, manualDeadlines = false } = {}) {
   const elements = new Map();
   const events = [];
   const writes = [];
@@ -77,8 +124,11 @@ function environment({ language = 'en', stored, fail = [], delay = {}, tables = 
     createElement: make, getElementById: id => elements.get(id), querySelectorAll: () => [],
   };
   const selector = make(); elements.set('lang-select', selector);
-  const fetch = async url => {
+  const deadlines = new Set();
+  const fetch = async (url, options) => {
     const lang = String(url).match(/([^/]+)\.json$/)[1];
+    const override = fetchOverride?.(lang, options);
+    if (override) return override;
     await new Promise(resolve => setTimeout(resolve, delay[lang] || 0));
     if (fail.includes(lang)) throw new Error('Offline');
     return { ok: true, json: async () => tables[lang] };
@@ -86,12 +136,15 @@ function environment({ language = 'en', stored, fail = [], delay = {}, tables = 
   const context = vm.createContext({ document, navigator: { languages: [language], language }, location: { reload() {} }, localStorage: {
     getItem() { if (storageError) throw new Error('Disabled'); return stored; },
     setItem(k, v) { if (storageError) throw new Error('Disabled'); writes.push([k, v]); },
-  }, URL, AbortController, setTimeout, clearTimeout, Event, console: { warn() {}, error() {} }, fetch });
+  }, URL, AbortController,
+    setTimeout: manualDeadlines ? (fn, ms) => { assert.equal(ms, 8000); deadlines.add(fn); return fn; } : setTimeout,
+    clearTimeout: manualDeadlines ? fn => deadlines.delete(fn) : clearTimeout,
+    Event, console: { warn() {}, error() {} }, fetch });
   context.window = context;
   context.dispatchEvent = event => events.push(event.type);
   vm.runInContext(loader, context);
   vm.runInContext(fs.readFileSync(path.join(web, 'ui-messages.js'), 'utf8'), context);
-  return { I18n: context.I18n, document, selector, classes, writes, events };
+  return { I18n: context.I18n, document, selector, classes, writes, events, deadlines };
 }
 
 test('all existing languages initialize asynchronously with native selector names', async () => {
@@ -132,6 +185,23 @@ test('failure of English produces a visible recovery screen, never keys', async 
   assert.equal(e.classes.has('i18n-loading'), false);
 });
 
+test('empty or incomplete default catalog presents the recovery screen', async () => {
+  for (const en of [{}, { 'login.welcome': catalogs.en['login.welcome'] },
+    { ...catalogs.en, 'toast.languageLoadError': '  ' }]) {
+    const e = environment({ language: 'fr', tables: { ...catalogs, en } });
+    assert.equal(await e.I18n.ready, false);
+    assert.match(e.document.body.children[0].textContent, /could not load/);
+    assert.equal(e.classes.has('i18n-loading'), false);
+  }
+});
+
+test('blank downloaded translations fall back to English', async () => {
+  const e = environment({ language: 'fr', tables: { ...catalogs, fr: { 'login.welcome': '   ' } } });
+  assert.equal(await e.I18n.ready, true);
+  assert.equal(e.I18n.lang, 'en');
+  assert.equal(e.I18n.t('login.welcome'), catalogs.en['login.welcome']);
+});
+
 test('last language selection wins even when requests finish out of order', async () => {
   const e = environment({ delay: { fr: 30, es: 1 } }); await e.I18n.ready;
   await Promise.all([e.I18n.setLanguage('fr'), e.I18n.setLanguage('es')]);
@@ -170,6 +240,38 @@ test('regional catalogs inherit missing keys from their base before English', as
   for (const [code, base] of Object.entries({pt_BR:'pt',zh_TW:'zh',en_GB:'en',en_US:'en'})) {
     const e = environment({ language:code, tables:{...catalogs,[code]:{}} }); await e.I18n.ready;
     assert.equal(e.I18n.t('login.welcome'),catalogs[base]['login.welcome'],code);
+  }
+});
+
+test('startup with an unavailable regional catalog selects its available parent', async () => {
+  for (const [code, base] of Object.entries({ pt_BR: 'pt', zh_TW: 'zh' })) {
+    const e = environment({ stored: code, fail: [code], delay: { [base]: 15 } });
+    assert.equal(await e.I18n.ready, true);
+    assert.equal(e.I18n.lang, base);
+    assert.equal(e.selector.value, base);
+    assert.equal(e.document.documentElement.lang, base);
+    assert.equal(e.I18n.t('login.welcome'), catalogs[base]['login.welcome']);
+    assert.deepEqual(e.writes, [], 'retain the saved regional preference for retry on reload');
+    const unavailable = environment({ language: code, fail: [code, base] });
+    assert.equal(await unavailable.I18n.ready, true);
+    assert.equal(unavailable.I18n.lang, 'en');
+  }
+});
+
+test('missing-key notices inherit regional parent and English translations', async () => {
+  const key = 'toast.translationUnavailable';
+  const en = { ...catalogs.en, [key]: 'English fallback notice' };
+  for (const [code, base] of Object.entries({ pt_BR: 'pt', zh_TW: 'zh' })) {
+    const regional = environment({ language: code, tables: { ...catalogs, en, [code]: {} } });
+    assert.equal(await regional.I18n.ready, true);
+    assert.equal(regional.I18n.has('missing.internal.key'), false);
+    assert.equal(regional.I18n.t('missing.internal.key'), catalogs[base][key], code);
+    const noParent = environment({ language: code, fail: [base], tables: { ...catalogs, en, [code]: {} } });
+    assert.equal(await noParent.I18n.ready, true);
+    assert.equal(noParent.I18n.t('missing.internal.key'), en[key], code);
+    const complete = environment({ language: code });
+    assert.equal(await complete.I18n.ready, true);
+    assert.equal(complete.I18n.t('missing.internal.key'), catalogs[code][key], code);
   }
 });
 
@@ -220,10 +322,70 @@ test('tray, installer and backend catalogs have matching keys, formatting and no
 test('same-version installer upgrade excludes the mutable service configuration from wildcard copying', () => {
   const script=fs.readFileSync(path.join(root,'Core/Installer/setup.iss'),'utf8');
   const wildcard=script.split('\n').find(line=>line.startsWith('Source: "publish\\*"'));
-  assert.match(wildcard,/Excludes: "(?:[^"]*,)?service\.config\.json(?:,[^"]*)?"/);
-  // El gancho de Steam puede estar cargado: se cambia al reiniciar en vez de abortar la instalación.
-  assert.match(wildcard,/Excludes: "[^"]*\\steam\\osms-steamhook\.dll/);
-  assert.match(script,/Source: "publish\\steam\\osms-steamhook\.dll";[^\r\n]*restartreplace/);
+  assert.match(wildcard,/Excludes: "service\.config\.json"/);
   assert.match(script,/Source: "publish\\service\.config\.json";[^\r\n]*onlyifdoesntexist uninsneveruninstall/);
   assert.match(script,/AppId=\{\{F2A1B3C4-D5E6-7890-ABCD-EF1234567891\}/);
+});
+
+
+test('a stalled default catalog reaches recovery even if response decoding ignores cancellation', async () => {
+  let finishBody, signal;
+  const e = environment({ manualDeadlines: true, fetchOverride(lang, options) {
+    if (lang !== 'en') return;
+    signal = options.signal;
+    return { ok: true, json: () => new Promise(resolve => { finishBody = resolve; }) };
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof finishBody, 'function');
+  assert.equal(e.deadlines.size, 1);
+  [...e.deadlines][0]();
+  assert.equal(signal.aborted, true);
+  const result = await Promise.race([e.I18n.ready, new Promise(resolve => setImmediate(() => resolve('pending')))]);
+  assert.equal(result, false);
+  assert.equal(e.deadlines.size, 0);
+  assert.equal(e.classes.has('i18n-loading'), false);
+  finishBody(catalogs.en);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e.I18n.has('login.welcome'), false);
+});
+
+test('timed-out language downloads cannot poison a subsequent successful retry', async () => {
+  let finishBody, attempts = 0;
+  const e = environment({ manualDeadlines: true, fetchOverride(lang) {
+    if (lang !== 'fr') return;
+    if (++attempts === 1) return { ok: true, json: () => new Promise(resolve => { finishBody = resolve; }) };
+    return { ok: true, json: async () => catalogs.fr };
+  } });
+  await e.I18n.ready;
+  const first = e.I18n.setLanguage('fr');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e.deadlines.size, 1);
+  [...e.deadlines][0]();
+  assert.equal(await Promise.race([first, new Promise(resolve => setImmediate(() => resolve('pending')))]), false);
+  assert.equal(e.I18n.lang, 'en');
+  assert.equal(await e.I18n.setLanguage('fr'), true);
+  finishBody({ 'login.welcome': 'Late translation' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e.I18n.t('login.welcome'), catalogs.fr['login.welcome']);
+  assert.equal(attempts, 2);
+  assert.equal(e.deadlines.size, 0);
+});
+
+test('diagnostic messages select usable text from structured error responses', async () => {
+  const e = environment(); await e.I18n.ready;
+  const message = body => e.I18n.message(JSON.stringify(body));
+  assert.equal(message({ detail: { reason: 'fixture' }, message: 'Diagnostic detail' }), 'Diagnostic detail');
+  assert.equal(message({ detail: 123, message: ['fixture'], title: 'Diagnostic title' }), 'Diagnostic title');
+  assert.equal(message({ detail: '   ', message: 'Useful message' }), 'Useful message');
+  assert.equal(message({ detail: false, title: 'error.busy' }), catalogs.en['error.busy']);
+});
+
+test('diagnostic messages preserve existing text and generic fallbacks', async () => {
+  const e = environment(); await e.I18n.ready;
+  assert.equal(e.I18n.message('Diagnostic text'), 'Diagnostic text');
+  assert.equal(e.I18n.message(JSON.stringify('Diagnostic text')), 'Diagnostic text');
+  assert.equal(e.I18n.message(JSON.stringify({ detail: 'First', message: 'Second' })), 'First');
+  assert.equal(e.I18n.message(JSON.stringify({ detail: 'Ya hay una operación' })), catalogs.en['error.busy']);
+  assert.equal(e.I18n.message(''), catalogs.en['error.request']);
+  assert.equal(e.I18n.message(JSON.stringify({ status: 500 })), '{"status":500}');
 });

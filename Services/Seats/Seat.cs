@@ -121,7 +121,7 @@ public class Seat
     public List<SeatDevice>  Devices      { get; set; } = [];
     public Guid?             SessionId    { get; set; }
     public bool              AutoStart    { get; set; }
-    /// <summary>Mientras el puesto está activo, la sesión no se sirve por Moonlight/WebRTC (Sunshine en pausa).</summary>
+    /// <summary>Mientras el puesto está activo, la sesión no se sirve por Moonlight/Artemis (Sunshine en pausa).</summary>
     public bool              ExclusiveSession { get; set; } = true;
     public DateTime          CreatedAt    { get; set; } = DateTime.UtcNow;
 

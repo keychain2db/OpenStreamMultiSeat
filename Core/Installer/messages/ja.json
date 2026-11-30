@@ -2,7 +2,7 @@
   "GroupService": "サービス:",
   "TaskStartService": "インストール直後にサービスを開始する",
   "IconComment": "OpenStreamMS コントロールパネル",
-  "StatusInstallService": "Windows サービスを登録し、ドライバー (ViGEmBus、HidHide) をインストールしています...",
+  "StatusInstallService": "Windows サービスを登録しています...",
   "StatusRemoveRemoteIdd": "以前のディスプレイ ドライバー (RemoteIdd) を削除しています...",
   "StatusInstallRemoteIdd": "ワークステーション ディスプレイ ドライバー (RemoteIdd) をインストールしています...",
   "StatusStartService": "サービスを開始しています...",

@@ -27,11 +27,6 @@ public partial class StreamSessionService
     private readonly ConcurrentDictionary<Guid, SunshineManager> _sunshine = new();
     /// <summary>Sesiones cuyo Sunshine se está relanzando a propósito: el monitor no las toca.</summary>
     private readonly ConcurrentDictionary<Guid, byte> _sunshineRelaunching = new();
-    /// <summary>
-    /// Sesiones locales que no arrancaron porque nadie tenía sesión iniciada en Windows (arranque
-    /// del equipo, cierre de sesión): el monitor las arranca cuando alguien entra en la consola.
-    /// </summary>
-    private readonly ConcurrentDictionary<Guid, byte> _awaitingConsoleUser = new();
 
     private static readonly string SessionsFile =
         Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sessions.json");
@@ -61,8 +56,7 @@ public partial class StreamSessionService
                                 string? sunshineAuthUser = null, string? sunshineAuthPass = null,
                                 bool rotateSunshineCredentials = false,
                                 bool isolated = false, bool isolatedEphemeral = false,
-                                StreamProtocol streamProtocol = StreamProtocol.Both,
-                                int webRtcPort = 0, int webRtcMediaPortMin = 0, int webRtcMediaPortMax = 0,
+                                StreamProtocol streamProtocol = StreamProtocol.Moonlight,
                                 bool local = false, string? reuseIsolatedUser = null,
                                 int rdpDisplayScale = 100,
                                 RdpCompositionMode rdpComposition = RdpCompositionMode.Smooth,
@@ -88,8 +82,6 @@ public partial class StreamSessionService
             EnsureReusable(reuseIsolatedUser);
         }
 
-        // Puertos WebRTC sin indicar (0) = los primeros libres.
-        var suggested = SunshinePorts.Suggest(_sessions.Values.ToList());
         var session = new StreamSession
         {
             Name               = name,
@@ -109,7 +101,7 @@ public partial class StreamSessionService
             RdpComposition     = rdpComposition,
             Enabled            = enabled,
             UseStreamProfile   = useStreamProfile && !local,
-            SunshineStreamPort = sunshineStreamPort > 0 ? sunshineStreamPort : 47989,
+            SunshineStreamPort = sunshineStreamPort == 0 ? SunshinePorts.Suggest(_sessions.Values.ToList()).SunshineStreamPort : sunshineStreamPort,
             SunshineName       = NullIfBlank(sunshineName),
             Capture            = NullIfBlank(capture),
             GamepadType        = StreamSession.NormalizeGamepadType(gamepadType) ?? StreamSession.DefaultGamepadType,
@@ -124,9 +116,6 @@ public partial class StreamSessionService
             IsolatedEphemeral  = isolatedEphemeral && !local,
             IsolatedUsername   = reuseIsolatedUser,
             StreamProtocol     = streamProtocol,
-            WebRtcPort         = webRtcPort > 0 ? webRtcPort : suggested.WebRtcPort,
-            WebRtcMediaPortMin = webRtcMediaPortMin > 0 ? webRtcMediaPortMin : suggested.WebRtcMediaPortMin,
-            WebRtcMediaPortMax = webRtcMediaPortMax > 0 ? webRtcMediaPortMax : suggested.WebRtcMediaPortMax,
         };
         EnsurePortsAvailable(session, _sessions.Values);
         _sessions[session.Id] = session;
@@ -176,12 +165,8 @@ public partial class StreamSessionService
     {
         var entry = ListOrphanUsers(withSizes: false).FirstOrDefault(e => e.Key == key && e.AccountExists)
             ?? throw new InvalidOperationException(RequestCulture.T("error.reuseUser"));
-        foreach (var rdpSession in RdpSessionCreator.FindUserSessions(entry.Name))
-        {
-            Logger.Log($"[SessionService] Cerrando la sesión de Windows {rdpSession} de '{entry.Name}' (usuario dedicado sin sesión).");
-            if (!RdpSessionCreator.LogoffAndWait(rdpSession, TimeSpan.FromSeconds(30)))
-                throw new InvalidOperationException(RequestCulture.T("error.orphanLogoff"));
-        }
+        var sid = IsolatedUserManager.RequireOwnedAccount(entry.Name);
+        RdpSessionCreator.LogoffLocalAccountSessions(entry.Name, sid);
     }
 
     /// <summary>
@@ -226,6 +211,8 @@ public partial class StreamSessionService
         {
             Interlocked.Increment(ref session.LifecycleGeneration);
             ForceStopInternal(session);
+            if (session.State == SessionState.Error)
+                throw new InvalidOperationException(session.ErrorMessage ?? "Windows session cleanup failed.");
         }
 
         _sessions.TryRemove(id, out _);
@@ -307,7 +294,6 @@ public partial class StreamSessionService
                                       bool rotateSunshineCredentials,
                                       bool isolated = false, bool isolatedEphemeral = false,
                                       StreamProtocol? streamProtocol = null,
-                                      int webRtcPort = 0, int webRtcMediaPortMin = 0, int webRtcMediaPortMax = 0,
                                       int rdpDisplayScale = 100,
                                       RdpCompositionMode rdpComposition = RdpCompositionMode.Smooth,
                                       bool restartIfActive = false,
@@ -316,8 +302,9 @@ public partial class StreamSessionService
                                       bool? allowPower = null)
     {
         var session = RequireSession(id);
+        var executable = ResolveExePath(sunshineExePath);
 
-bool active = session.State is SessionState.Starting or SessionState.Running;
+        bool active = session.State is SessionState.Starting or SessionState.Running;
         if (session.State == SessionState.Stopping)
             throw new InvalidOperationException(RequestCulture.T("session.stoppingWait"));
         if (active && !restartIfActive)
@@ -360,11 +347,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         {
             Id                 = session.Id,
             Name               = name,
-            SunshineStreamPort = sunshineStreamPort > 0 ? sunshineStreamPort : SunshinePorts.DefaultMoonlightPort,
+            SunshineStreamPort = sunshineStreamPort == 0 ? session.SunshineStreamPort : sunshineStreamPort,
             StreamProtocol     = streamProtocol ?? session.StreamProtocol,
-            WebRtcPort         = webRtcPort > 0 ? webRtcPort : session.WebRtcPort,
-            WebRtcMediaPortMin = webRtcMediaPortMin > 0 ? webRtcMediaPortMin : session.WebRtcMediaPortMin,
-            WebRtcMediaPortMax = webRtcMediaPortMax > 0 ? webRtcMediaPortMax : session.WebRtcMediaPortMax,
         };
         EnsurePortsAvailable(candidate, _sessions.Values);
 
@@ -375,13 +359,16 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         {
             Logger.Log($"[{session.Name}] Deteniendo la sesión para aplicar la nueva configuración...", session.Id);
             Stop(id);
+            if (session.State == SessionState.Error)
+                throw new InvalidOperationException(session.ErrorMessage ?? "Apollo cleanup failed.");
         }
+        if (_sunshine.ContainsKey(id) || session.RdpSessionId != 0 || session.FreeRdpPid != 0)
+            throw new InvalidOperationException("An earlier session requires cleanup before editing.");
 
-        var oldExe   = session.SunshineExePath;
-        var oldPorts = PortSignature(session);
-        var oldProtocol = session.StreamProtocol;
+        if (PortSignature(session) != PortSignature(candidate))
+            RemoveFirewallRule(id);
         session.Name               = name;
-        session.SunshineExePath    = ResolveExePath(sunshineExePath);
+        session.SunshineExePath    = executable;
         session.RdpBackground      = rdpBackground;
         session.VddEnabled         = vddEnabled;
         session.RdpWidth           = rdpWidth  > 0 ? rdpWidth  : 1920;
@@ -390,7 +377,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         session.RdpColorDepth      = NormalizeRdpColorDepth(rdpColorDepth);
         session.RdpDisplayScale    = RdpDisplayScales.Normalize(rdpDisplayScale);
         session.RdpComposition     = rdpComposition;
-        session.SunshineStreamPort = sunshineStreamPort > 0 ? sunshineStreamPort : 47989;
+        session.SunshineStreamPort = candidate.SunshineStreamPort;
         session.UseStreamProfile   = useStreamProfile;
         session.SunshineName       = NullIfBlank(sunshineName);
         session.Capture            = NullIfBlank(capture);
@@ -409,9 +396,6 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         session.OriginWebUiAllowed = NullIfBlank(originWebUiAllowed);
         session.RotateSunshineCredentials = rotateSunshineCredentials;
         session.StreamProtocol     = candidate.StreamProtocol;
-        session.WebRtcPort         = candidate.WebRtcPort;
-        session.WebRtcMediaPortMin = candidate.WebRtcMediaPortMin;
-        session.WebRtcMediaPortMax = candidate.WebRtcMediaPortMax;
 
         // Si se desactiva el aislamiento, limpiar el usuario dedicado que quedaba
         if (session.Isolated && !isolated)
@@ -435,29 +419,6 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         var newPass = NullIfBlank(sunshineAuthPass);
         if (newUser is not null) session.SunshineAuthUser = newUser;
         if (newPass is not null) session.SunshineAuthPass = newPass;
-
-        // Recrear el SunshineManager con la nueva configuración
-        _sunshine.TryRemove(id, out _);
-
-        // Si cambió la plantilla de Sunshine, borrar la instancia para forzar re-copia
-        if (!string.Equals(oldExe, session.SunshineExePath, StringComparison.OrdinalIgnoreCase))
-        {
-            var instanceDir = GetSunshineInstanceDir(id);
-            if (Directory.Exists(instanceDir))
-                try { Directory.Delete(instanceDir, recursive: true); } catch { }
-        }
-
-        if (Directory.Exists(GetSunshineInstanceDir(id)))
-        {
-            // El protocolo también se puede cambiar desde el panel de Sunshine: dejarlo escrito ya
-            // para que el próximo arranque no adopte el valor viejo de sunshine.conf.
-            if (oldProtocol != session.StreamProtocol)
-                WriteStreamProtocolToInstance(session);
-
-            // Si cambiaron puertos o protocolo, rehacer las reglas de firewall
-            if (oldPorts != PortSignature(session))
-                AddFirewallRule(session);
-        }
 
         Logger.Log($"[{session.Name}] Configuración actualizada.");
         SaveSessions();
@@ -491,8 +452,12 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             if (session.State is SessionState.Starting or SessionState.Running or SessionState.Stopping)
                 throw new InvalidOperationException($"La sesión ya está en estado '{session.State}'.");
 
-            // Dos Sunshine activos no pueden compartir puertos: el segundo no arrancaría bien.
-            EnsurePortsAvailable(session, ActiveSessions());
+            if (_sunshine.ContainsKey(id) || session.CaptureAdmission is not null || session.FreeRdpPid != 0 ||
+                (!session.Local && !session.IsComposite && session.RdpSessionId != 0))
+                throw new InvalidOperationException("An earlier session still requires cleanup; use Restart after recovery.");
+
+            // Configured ports remain reserved even for stopped sessions.
+            EnsurePortsAvailable(session, _sessions.Values);
 
             session.State        = SessionState.Starting;
             session.ErrorMessage = null;
@@ -504,73 +469,102 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     }
 
     /// <summary>
-    /// Cambia los protocolos que sirve el Sunshine de la sesión. Funciona en caliente: escribe
-    /// <c>stream_protocol</c> en <c>sunshine.conf</c>, rehace el firewall y, si la sesión está activa,
-    /// relanza solo Sunshine (la sesión RDP sigue viva).
+    /// Guarda la intención y las reservas de una sesión detenida. La disponibilidad
+    /// del transporte se valida por separado al arrancar.
     /// </summary>
-    public StreamSession SetStreamProtocol(Guid id, StreamProtocol protocol)
+    public StreamSession SetStreamProtocol(Guid id, StreamProtocol protocol,
+        int? webRtcPort = null, int? webRtcMediaPortMin = null, int? webRtcMediaPortMax = null)
     {
         var session = RequireSession(id);
-        if (session.StreamProtocol == protocol) return session;
-
-        var candidate = new StreamSession
+        lock (session.LifecycleLock)
         {
-            Id                 = session.Id,
-            Name               = session.Name,
-            SunshineStreamPort = session.SunshineStreamPort,
-            StreamProtocol     = protocol,
-            WebRtcPort         = session.WebRtcPort,
-            WebRtcMediaPortMin = session.WebRtcMediaPortMin,
-            WebRtcMediaPortMax = session.WebRtcMediaPortMax,
-        };
-        EnsurePortsAvailable(candidate, _sessions.Values);
+            if (protocol == StreamProtocol.Moonlight && session.StreamProtocol == protocol &&
+                !webRtcPort.HasValue && !webRtcMediaPortMin.HasValue && !webRtcMediaPortMax.HasValue)
+                return session;
+            if (session.State is SessionState.Starting or SessionState.Running or SessionState.Stopping ||
+                _sunshine.ContainsKey(id) || session.CaptureAdmission is not null ||
+                session.RdpSessionId != 0 || session.FreeRdpPid != 0)
+                throw new InvalidOperationException("An earlier session requires cleanup before changing its protocol.");
 
-        session.StreamProtocol = protocol;
-        SaveSessions();
-        Logger.Log($"[{session.Name}] Protocolo de streaming: {protocol.ToConfigValue()}.", session.Id);
+            // Do not change dormant values during native-only conversion. To edit
+            // the WebRTC allocation, explicitly request a pending WebRTC mode.
+            if (protocol == StreamProtocol.Moonlight &&
+                (webRtcPort.HasValue || webRtcMediaPortMin.HasValue || webRtcMediaPortMax.HasValue))
+                throw new InvalidOperationException("Select WebRtc or Both to edit the pending WebRTC allocation.");
+            var candidate = new StreamSession
+            {
+                Id = id,
+                Name = session.Name,
+                SunshineStreamPort = session.SunshineStreamPort,
+                StreamProtocol = protocol,
+                WebRtcPort = webRtcPort ?? session.WebRtcPort,
+                WebRtcMediaPortMin = webRtcMediaPortMin ?? session.WebRtcMediaPortMin,
+                WebRtcMediaPortMax = webRtcMediaPortMax ?? session.WebRtcMediaPortMax,
+            };
+            var problem = SunshinePorts.ValidateConfiguration(candidate) ??
+                SunshinePorts.FindConflict(candidate, _sessions.Values);
+            if (problem is not null) throw new InvalidOperationException(problem);
+            if (session.StreamProtocol == protocol && session.WebRtcPort == candidate.WebRtcPort &&
+                session.WebRtcMediaPortMin == candidate.WebRtcMediaPortMin &&
+                session.WebRtcMediaPortMax == candidate.WebRtcMediaPortMax) return session;
 
-        if (Directory.Exists(GetSunshineInstanceDir(id)))
-        {
-            WriteStreamProtocolToInstance(session);
-            AddFirewallRule(session);
+            // Saving a reservation is not a start request. Only the verified launch
+            // path may create scoped firewall rules.
+            RemoveFirewallRule(id);
+            session.StreamProtocol = protocol;
+            session.WebRtcPort = candidate.WebRtcPort;
+            session.WebRtcMediaPortMin = candidate.WebRtcMediaPortMin;
+            session.WebRtcMediaPortMax = candidate.WebRtcMediaPortMax;
+            SaveSessions();
+            Logger.Log($"[{session.Name}] Protocolo de streaming: {protocol}.", session.Id);
+            return session;
         }
-
-        if (session.State == SessionState.Running)
-            RelaunchSunshine(session, "cambio de protocolo");
-
-        return session;
     }
 
     /// <summary>Puertos libres para una sesión nueva.</summary>
     public SuggestedPortsResponse SuggestPorts() => SunshinePorts.Suggest(_sessions.Values.ToList());
 
     /// <summary>
-    /// Si el Sunshine configurado para la sesión trae WebRTC (build de sunshine-webrtc).
-    /// </summary>
-    public static bool SupportsWebRtc(StreamSession session) =>
-        SunshineCapabilities.SupportsWebRtc(session.SunshineExePath);
-
-    /// <summary>
     /// Para el Sunshine de una sesión activa y deja que el monitor lo relance con la configuración
     /// actual. Mientras dura, el monitor no lo toca, así no arranca un segundo Sunshine con la
     /// configuración vieja ni con los puertos aún ocupados.
     /// </summary>
+    // Keep ownership until Stop confirms termination. The caller serializes the
+    // lifecycle transition; a failed stop must never make a second host eligible.
+    private void StopTrackedSunshine(StreamSession session)
+    {
+        if (_sunshine.TryGetValue(session.Id, out var mgr))
+        {
+            mgr.Stop();
+            if (!_sunshine.TryRemove(new KeyValuePair<Guid, SunshineManager>(session.Id, mgr)))
+                throw new InvalidOperationException("Apollo manager changed during stop.");
+        }
+        session.SunshinePid = 0;
+    }
+
+    private void RetainStreamingStopFailure(StreamSession session, Exception ex)
+    {
+        session.State = SessionState.Error;
+        session.ErrorMessage = "Apollo stop could not be confirmed: " + ex.Message;
+        Logger.Warning(session.ErrorMessage, session.Id);
+    }
+
     private void RelaunchSunshine(StreamSession session, string reason)
     {
-        _sunshineRelaunching[session.Id] = 0;
-        try
+        lock (session.LifecycleLock)
         {
-            if (_sunshine.TryRemove(session.Id, out var mgr))
+            _sunshineRelaunching[session.Id] = 0;
+            try
             {
-                try { mgr.Stop(); }
-                catch (Exception ex) { Logger.Warning($"[{session.Name}] Aviso al parar Sunshine ({reason}): {ex.Message}", session.Id); }
+                StopTrackedSunshine(session);
+                Logger.Log($"[{session.Name}] Apollo detenido por {reason}; se relanzará automáticamente.", session.Id);
             }
-            session.SunshinePid = 0;
-            Logger.Log($"[{session.Name}] Sunshine detenido por {reason}; se relanzará automáticamente.", session.Id);
-        }
-        finally
-        {
-            _sunshineRelaunching.TryRemove(session.Id, out _);
+            catch (Exception ex)
+            {
+                RetainStreamingStopFailure(session, ex);
+                throw;
+            }
+            finally { _sunshineRelaunching.TryRemove(session.Id, out _); }
         }
     }
 
@@ -583,19 +577,26 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
     /// <summary>
     /// Para el Sunshine de la sesión y evita que el monitor lo relance: la sesión deja de
-    /// servirse por Moonlight/WebRTC mientras un puesto local la usa en exclusiva.
+    /// servirse por Moonlight/Artemis mientras un puesto local la usa en exclusiva.
     /// </summary>
     public void PauseSunshine(Guid id, string reason)
     {
         var session = RequireSession(id);
-        if (!_sunshinePaused.TryAdd(id, 0)) return;
-        if (_sunshine.TryRemove(id, out var mgr))
+        lock (session.LifecycleLock)
         {
-            try { mgr.Stop(); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] Aviso al pausar Sunshine: {ex.Message}", id); }
+            if (!_sunshinePaused.TryAdd(id, 0)) return;
+            try
+            {
+                StopTrackedSunshine(session);
+                Logger.Log($"[{session.Name}] Apollo en pausa ({reason}).", id);
+            }
+            catch (Exception ex)
+            {
+                _sunshinePaused.TryRemove(id, out _);
+                RetainStreamingStopFailure(session, ex);
+                throw;
+            }
         }
-        session.SunshinePid = 0;
-        Logger.Log($"[{session.Name}] Sunshine en pausa ({reason}).", id);
     }
 
     /// <summary>Quita la pausa: el monitor relanza Sunshine en su siguiente pasada.</summary>
@@ -618,8 +619,12 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         if (session.State != SessionState.Running || session.RdpSessionId == 0 || session.Local)
             throw new InvalidOperationException(RequestCulture.T("error.request"));
 
+        if (session.CaptureAdmission is not null)
+            throw new InvalidOperationException("RemoteIdd qualification does not support device-changing RDP reconnects.");
+        var binding = session.RdpLogon ?? throw new InvalidOperationException("[RDP] No original logon binding.");
+        RdpSessionCreator.RequireBoundLogon(binding, session.RdpSessionId);
         var user = ResolveUser(session);
-        var rdpId = RdpSessionCreator.Reconnect(user, session.RdpSessionId, width, height,
+        var rdpId = RdpSessionCreator.Reconnect(user, session.RdpSessionId, binding, width, height,
                                                 frameRate, session.RdpColorDepth, out int clientPid,
                                                 preferMstsc: !string.Equals(_defaultConfig.RdpClient, "freerdp", StringComparison.OrdinalIgnoreCase),
                                                 remoteIdd: UsesRemoteIdd(session),
@@ -675,23 +680,32 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     {
         var session = RequireSession(id);
 
+        int generation;
         lock (session.LifecycleLock)
         {
             if (session.State is not (SessionState.Starting or SessionState.Running))
                 throw new InvalidOperationException(RequestCulture.T("error.request"));
 
             session.State = SessionState.Stopping;
-            Interlocked.Increment(ref session.LifecycleGeneration);
+            generation = Interlocked.Increment(ref session.LifecycleGeneration);
         }
         Logger.Log($"[{session.Name}] Deteniendo...", session.Id);
-        ForceStopInternal(session);
+        lock (session.StartGate)
+        {
+            if (Volatile.Read(ref session.LifecycleGeneration) == generation)
+                ForceStopLocked(session, restarting: false);
+        }
     }
 
     /// <summary>
     /// Reinicia una sesión: mata todos sus procesos (FreeRDP, Sunshine, logoff) y la vuelve a iniciar.
     /// No comprueba precondiciones de estado — funciona aunque la sesión esté colgada en Starting/Stopping/Error.
     /// </summary>
-    public void Restart(Guid id)
+    public void Restart(Guid id) => RestartWithGeneration(id);
+
+    // Seat restart must observe the exact requested generation, not an
+    // unrelated subsequent stream start which happens to reach Running.
+    internal int RestartWithGeneration(Guid id)
     {
         var session = RequireSession(id);
         Logger.Log($"[{session.Name}] Reinicio solicitado (estado actual: {session.State}).", session.Id);
@@ -704,6 +718,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         }
 
         _ = Task.Run(() => DoRestart(session, generation));
+        return generation;
     }
 
     private void DoRestart(StreamSession session, int generation)
@@ -711,7 +726,12 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         Logger.SetSessionContext(session.Id);
         try
         {
-            ForceStopInternal(session, restarting: true);
+            lock (session.StartGate)
+            {
+                if (Volatile.Read(ref session.LifecycleGeneration) != generation) return;
+                ForceStopLocked(session, restarting: true);
+            }
+            if (session.State == SessionState.Error) return;
 
             // Pausa breve para que Windows libere el sessionId y los locks del usuario
             Thread.Sleep(1500);
@@ -737,10 +757,17 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
     /// <summary>
     /// Lógica de force-kill compartida por Stop y Restart. Mata FreeRDP, Sunshine y hace logoff
-    /// de la sesión Windows. Siempre deja la sesión en estado Stopped al terminar.
+    /// de la sesión Windows. Conserva el estado Error si no puede confirmar el cierre.
     /// </summary>
     private void ForceStopInternal(StreamSession session, bool restarting = false)
     {
+        lock (session.StartGate) ForceStopLocked(session, restarting);
+    }
+
+    private void ForceStopLocked(StreamSession session, bool restarting)
+    {
+        bool cleanupFailed = false;
+        RevokeCapture(session);
         try
         {
             // Ganchos de extensiones: antes de cerrar nada, con la sesión de Windows aún viva.
@@ -755,7 +782,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             {
                 var killTask = Task.Run(mgr.Stop);
                 if (!killTask.Wait(TimeSpan.FromSeconds(10)))
-                    Logger.Warning($"[{session.Name}] Timeout al matar Sunshine.", session.Id);
+                    throw new TimeoutException("Sunshine termination could not be confirmed; Windows session retained.");
             }
             // Forzar recreación del SunshineManager en el próximo Start
             _sunshine.TryRemove(session.Id, out _);
@@ -768,9 +795,11 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             if (session.RdpSessionId > 0)
             {
                 // La compuesta corre en la sesión de Windows de uno de sus miembros: tampoco se cierra.
-                if (!session.Local && !session.IsComposite && !StreamProfileSetup.LogoffSession(session.RdpSessionId))
-                    Logger.Warning($"[{session.Name}] La sesión Windows {session.RdpSessionId} no terminó de cerrarse.", session.Id);
+                if (!session.Local && !session.IsComposite &&
+                    !RdpSessionCreator.LogoffBoundSession(session.RdpSessionId, session.RdpLogon, TimeSpan.FromSeconds(30)))
+                    throw new InvalidOperationException("[RDP] Windows logoff could not be safely authorized or confirmed. Recover the original session manually.");
                 session.RdpSessionId = 0;
+                session.RdpLogon = null;
             }
 
             if (session.FreeRdpPid > 0)
@@ -791,22 +820,27 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             if (session.IsComposite)
                 ReleaseComposite(session, restarting);
 
-            // Modo efímero: borrar el perfil del usuario aislado en segundo plano
-            // (profsvc tarda unos segundos en descargar el hive tras el logoff)
-            if (session.Isolated && session.IsolatedEphemeral)
-                _ = IsolatedUserManager.DeleteProfileWithRetryAsync(session.GetIsolatedUser(), session.Name);
+            // Never queue username-based deletion that can outlive this lifecycle.
+            // If profsvc has not released the hive, the next startup must retry before logon.
+            if (session.Isolated && session.IsolatedEphemeral &&
+                !IsolatedUserManager.TryDeleteProfile(session.GetIsolatedUser(), out var profileError))
+                Logger.Warning($"[{session.Name}] Ephemeral profile cleanup deferred: {profileError}", session.Id);
         }
         catch (Exception ex)
         {
+            cleanupFailed = true;
+            session.ErrorMessage = ex.Message;
             Logger.Warning($"[{session.Name}] Aviso al detener: {ex.Message}", session.Id);
         }
         finally
         {
-            // Garantizado: el estado SIEMPRE llega a Stopped
-            session.State     = SessionState.Stopped;
+            // A restart still owns the desktop transition during its settle delay.
+            // Do not expose Stopped to concurrent edit/delete/start requests.
+            session.State     = cleanupFailed ? SessionState.Error :
+                restarting ? SessionState.Stopping : SessionState.Stopped;
             session.StoppedAt = DateTime.UtcNow;
-            session.SunshinePid = 0;
-            Logger.Log($"[{session.Name}] Detenida.", session.Id);
+            if (!cleanupFailed) session.SunshinePid = 0;
+            if (!cleanupFailed) Logger.Log($"[{session.Name}] Detenida.", session.Id);
         }
     }
 
@@ -836,7 +870,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                 })
                 {
                     await Task.Delay(delay);
-                    if (session.State != SessionState.Running) return;
+                    if (session.State != SessionState.Running ||
+                        !_sunshine.TryGetValue(id, out var current) || !ReferenceEquals(current, mgr)) return;
                     mgr.FlushStateMirror();
                     Logger.Log($"[{session.Name}] Mirror diferido de sunshine_state.json ejecutado tras mutación de pareos.", id);
                 }
@@ -855,30 +890,28 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     // ── RECUPERACIÓN ──────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Reinicia la sesion completa cuando Sunshine se cierra inesperadamente.
+    /// Recover Sunshine without logging off Windows: OBS and other applications
+    /// belong to the desktop, not to the streaming process.
     /// </summary>
-    private void RestartAfterSunshineFault(StreamSession session, string? reason)
+    private void RecoverSunshineFault(StreamSession session, string? reason)
     {
-        if (session.State != SessionState.Running)
-            return;
-
-        var message = string.IsNullOrWhiteSpace(reason)
-            ? BackendText.Get("error.request")
-            : $"{reason} {BackendText.Get("error.request")}";
-
-        Logger.Log($"[{session.Name}] {message}", session.Id);
-        int generation;
+        var message = string.IsNullOrWhiteSpace(reason) ? BackendText.Get("error.request") : reason;
         lock (session.LifecycleLock)
         {
-            // Detenida o reiniciada por otra orden entre la comprobación y aquí.
             if (session.State != SessionState.Running) return;
-            session.State = SessionState.Stopping;
-            session.ErrorMessage = message;
             session.SunshinePid = 0;
-            generation = Interlocked.Increment(ref session.LifecycleGeneration);
+            if (!session.SunshineRecovery.TryRetry(Environment.TickCount64))
+            {
+                session.State = SessionState.Error;
+                session.ErrorMessage = $"{message} Automatic Sunshine recovery limit reached; Windows session retained.";
+                Logger.Warning(session.ErrorMessage, session.Id);
+                return;
+            }
+            // EnsureRunning has cleared the failed process ID. On the next monitor
+            // tick it can launch Sunshine in the same verified logon. Do not invoke
+            // DoRestart/ForceStopInternal, which would log off the desktop.
+            Logger.Warning($"[{session.Name}] {message} Retrying Sunshine without logging off Windows.", session.Id);
         }
-
-        _ = Task.Run(() => DoRestart(session, generation));
     }
 
     // ── AUTO-ARRANQUE (llamado al iniciar el servicio) ────────────────────────
@@ -905,48 +938,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
     // ── MONITORIZACIÓN (llamado por el BackgroundService cada 5 s) ───────────
 
-    /// <summary>
-    /// Arranca las sesiones locales de auto-arranque que esperaban a que alguien iniciara sesión
-    /// en Windows. Al encender el equipo el servicio arranca antes de que nadie entre, y la sesión
-    /// local se quedaba en error hasta arrancarla a mano (issue #80).
-    /// </summary>
-    private void StartLocalsAwaitingConsoleUser()
-    {
-        if (_awaitingConsoleUser.IsEmpty) return;
-
-        // Recién iniciada la sesión de Windows, el escritorio aún se está montando: se deja un
-        // margen antes de lanzar Sunshine en ella.
-        uint consoleId = 0;
-        if (!ConsoleSession.TryGetUser(out consoleId, out _, out _)) _consoleUserSince = null;
-        else if (_consoleUserSince is not { } since || since.Session != consoleId) _consoleUserSince = (consoleId, DateTime.UtcNow);
-        bool ready = _consoleUserSince is { } seen && DateTime.UtcNow - seen.At >= ConsoleLogonGrace;
-
-        foreach (var id in _awaitingConsoleUser.Keys)
-        {
-            // Arrancada, borrada o sacada del auto-arranque entretanto: ya no se espera.
-            if (!_sessions.TryGetValue(id, out var session) || !session.Enabled || session.State != SessionState.Error)
-            {
-                _awaitingConsoleUser.TryRemove(id, out _);
-                continue;
-            }
-            if (!ready) continue;
-
-            _awaitingConsoleUser.TryRemove(id, out _);
-            Logger.Log($"[{session.Name}] Hay una sesión iniciada en Windows ({consoleId}): se arranca la sesión local.", session.Id);
-            try { Start(id); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] No se pudo arrancar al iniciar sesión en Windows: {ex.Message}", session.Id); }
-        }
-    }
-
-    private (uint Session, DateTime At)? _consoleUserSince;
-    private static readonly TimeSpan ConsoleLogonGrace = TimeSpan.FromSeconds(10);
-
-    /// <summary>La sesión local no arranca porque nadie tiene sesión iniciada en Windows.</summary>
-    private sealed class NoConsoleUserException(string message) : Exception(message);
-
     public void MonitorAll()
     {
-        StartLocalsAwaitingConsoleUser();
         WatchComposites();
         try { EnsureHuds(); }
         catch (Exception ex) { Logger.Warning($"[HUD] {ex.Message}"); }
@@ -954,21 +947,38 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                                                              !_sunshineRelaunching.ContainsKey(s.Id) &&
                                                              !_sunshinePaused.ContainsKey(s.Id)))
         {
+            // Never wait for a seat whose recovery/lifecycle operation owns the lock.
+            if (Volatile.Read(ref session.CaptureRecoveryPending) != 0 ||
+                !Monitor.TryEnter(session.LifecycleLock)) continue;
             Logger.SetSessionContext(session.Id);
             try
             {
+                if (session.State != SessionState.Running || _sunshinePaused.ContainsKey(session.Id) ||
+                    _sunshineRelaunching.ContainsKey(session.Id) || Volatile.Read(ref session.CaptureRecoveryPending) != 0 ||
+                    (AllowsLabCapture(session) && Volatile.Read(ref _captureShutdown) != 0)) continue;
+                if (!session.Local && !session.IsComposite)
+                    RdpSessionCreator.RequireBoundLogon(session.RdpLogon, session.RdpSessionId);
+                if (RecoverRetiredLabPrimary(session)) continue;
                 var mgr = GetOrCreateSunshineManager(session);
                 var result = mgr.EnsureRunning(session.RdpSessionId);
                 session.SunshinePid = result.Pid;
 
                 if (result.Status == SunshineRunStatus.UnexpectedExit)
                 {
-                    RestartAfterSunshineFault(session, result.Message);
+                    RecoverSunshineFault(session, result.Message);
                     continue;
                 }
 
                 if (result.Status == SunshineRunStatus.LaunchFailed)
                 {
+                    // Retirement may have been observed inside EnsureRunning
+                    // or its launch query, after the initial recovery check.
+                    if (RecoverRetiredLabPrimary(session)) continue;
+                    // Preserve the terminal admission identity for explicit recovery.
+                    // Never renew it or start Apollo against it; normal stop still
+                    // removes the desktop-owned reference.
+                    if (session.CaptureAdmission is { IsLive: false } terminal)
+                        try { terminal.Dispose(); } catch (Exception) { Logger.Warning("RemoteIdd terminal revoke not confirmed; grant will expire.", session.Id); }
                     var launchError = result.Message ?? BackendText.Get("error.request");
                     if (FailIfStillRunning(session, launchError))
                         Logger.Error($"[{session.Name}] Sunshine no pudo arrancar: {launchError}", session.Id);
@@ -977,10 +987,23 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             catch (Exception ex)
             {
                 Logger.Error($"[{session.Name}] Error en monitorización: {ex.Message}", session.Id);
+                // A token or device check can throw before EnsureRunning gets
+                // a chance to stop an unauthorized capture consumer. Preserve
+                // its process handle on termination failure, not just Error.
+                if (session.CaptureAdmission is not null || AllowsLabCapture(session))
+                {
+                    try { StopTrackedSunshine(session); }
+                    catch (Exception stopError)
+                    {
+                        RetainStreamingStopFailure(session, stopError);
+                        continue;
+                    }
+                }
                 FailIfStillRunning(session, ex.Message);
             }
             finally
             {
+                Monitor.Exit(session.LifecycleLock);
                 Logger.SetSessionContext(null);
             }
         }
@@ -1015,36 +1038,36 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     {
         try
         {
-            var data = _sessions.Values.Select(s => new SessionData(
-                s.Id, s.Name, s.Username, s.Domain, s.Password,
-                s.SunshineExePath, s.RdpBackground, s.VddEnabled,
-                s.RdpWidth, s.RdpHeight, s.Enabled,
-                s.CreatedAt, s.UseStreamProfile,
-                SunshineWebPort:    0, // legacy: no se usa, el valor autoritativo es SunshineStreamPort
-                s.SunshineName, s.Capture, s.Encoder, s.OutputName, s.OriginWebUiAllowed,
-                s.SunshineAuthUser, s.SunshineAuthPass, s.RotateSunshineCredentials,
-                SunshineStreamPort: s.SunshineStreamPort,
-                RdpFrameRate: s.RdpFrameRate,
-                RdpColorDepth: s.RdpColorDepth,
-                Isolated: s.Isolated,
-                IsolatedEphemeral: s.IsolatedEphemeral,
-                StreamProtocol: s.StreamProtocol,
-                WebRtcPort: s.WebRtcPort,
-                WebRtcMediaPortMin: s.WebRtcMediaPortMin,
-                WebRtcMediaPortMax: s.WebRtcMediaPortMax,
-                Local: s.Local,
-                IsolatedUsername: s.IsolatedUsername,
-                RdpDisplayScale: s.RdpDisplayScale,
-                RdpComposition: s.RdpComposition,
-                Composite: s.Composite,
-                CompositeInput: s.CompositeInput,
-                GamepadType: s.GamepadType,
-                AllowPower: s.AllowPower));
-            // Fichero temporal + cambio de nombre: un corte a mitad de escritura no deja
-            // sessions.json truncado (se perderían todas las sesiones). El lock evita que dos
-            // guardados a la vez choquen entre sí.
+            // Serialize enumeration as well as writing. ConcurrentDictionary.Values
+            // captures a collection snapshot: taking it before the lock allows an
+            // older save to overwrite a newer create/delete with stale membership.
             lock (_saveLock)
             {
+                var data = _sessions.Values.Select(s => new SessionData(
+                    s.Id, s.Name, s.Username, s.Domain, s.Password,
+                    s.SunshineExePath, s.RdpBackground, s.VddEnabled,
+                    s.RdpWidth, s.RdpHeight, s.Enabled,
+                    s.CreatedAt, s.UseStreamProfile,
+                    SunshineWebPort:    0, // legacy: no se usa, el valor autoritativo es SunshineStreamPort
+                    s.SunshineName, s.Capture, s.Encoder, s.OutputName, s.OriginWebUiAllowed,
+                    s.SunshineAuthUser, s.SunshineAuthPass, s.RotateSunshineCredentials,
+                    SunshineStreamPort: s.SunshineStreamPort,
+                    RdpFrameRate: s.RdpFrameRate,
+                    RdpColorDepth: s.RdpColorDepth,
+                    Isolated: s.Isolated,
+                    IsolatedEphemeral: s.IsolatedEphemeral,
+                    StreamProtocol: s.StreamProtocol,
+                    WebRtcPort: s.WebRtcPort,
+                    WebRtcMediaPortMin: s.WebRtcMediaPortMin,
+                    WebRtcMediaPortMax: s.WebRtcMediaPortMax,
+                    Local: s.Local,
+                    IsolatedUsername: s.IsolatedUsername,
+                    RdpDisplayScale: s.RdpDisplayScale,
+                    RdpComposition: s.RdpComposition,
+                    Composite: s.Composite,
+                    CompositeInput: s.CompositeInput,
+                    GamepadType: s.GamepadType,
+                    AllowPower: s.AllowPower));
                 SecureFile.WriteAllText(SessionsFile, JsonSerializer.Serialize(data, JsonOpts));
             }
         }
@@ -1069,7 +1092,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                     ProtectedSecretConverter.IsLegacy(item, nameof(SessionData.Password)) ||
                     ProtectedSecretConverter.IsLegacy(item, nameof(SessionData.SunshineAuthPass))))
                 SecureFile.WriteAllText(SessionsFile, JsonSerializer.Serialize(data, JsonOpts));
-            var migrated = false;
+
 
             foreach (var d in data)
             {
@@ -1086,7 +1109,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                     Username           = d.Username,
                     Domain             = d.Domain,
                     Password           = d.Password,
-                    SunshineExePath    = d.SunshineExePath,
+                    SunshineExePath    = ApolloPayload.ExecutablePath,
                     RdpBackground      = d.RdpBackground,
                     VddEnabled         = d.VddEnabled,
                     RdpWidth           = d.RdpWidth  > 0 ? d.RdpWidth  : 1920,
@@ -1110,7 +1133,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                     Isolated           = d.Isolated,
                     IsolatedEphemeral  = d.IsolatedEphemeral,
                     IsolatedUsername   = IsolatedUserManager.IsManagedName(d.IsolatedUsername) ? d.IsolatedUsername : null,
-                    // Sesiones anteriores a WebRTC: siguen siendo solo Moonlight hasta que se cambie.
+                    // Keep the requested mode and allocation, including Both. Never silently
+                    // replace a requested transport with another one during deserialization.
                     StreamProtocol     = d.StreamProtocol ?? StreamProtocol.Moonlight,
                     WebRtcPort         = d.WebRtcPort,
                     WebRtcMediaPortMin = d.WebRtcMediaPortMin,
@@ -1123,24 +1147,9 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                     State              = SessionState.Stopped,
                 };
 
-                // Migración: sesiones anteriores a WebRTC reciben puertos WebRTC libres, distintos
-                // de los de las sesiones ya cargadas.
-                if (session.WebRtcPort <= 0 || session.WebRtcMediaPortMin <= 0 || session.WebRtcMediaPortMax <= 0)
-                {
-                    var suggested = SunshinePorts.Suggest(_sessions.Values.ToList());
-                    session.WebRtcPort         = suggested.WebRtcPort;
-                    session.WebRtcMediaPortMin = suggested.WebRtcMediaPortMin;
-                    session.WebRtcMediaPortMax = suggested.WebRtcMediaPortMax;
-                    migrated = true;
-                }
                 _sessions[session.Id] = session;
             }
             Logger.Log($"[SessionService] {data.Length} sesión(es) cargadas desde disco.");
-            if (migrated)
-            {
-                Logger.Log("[SessionService] Puertos WebRTC asignados a sesiones existentes.");
-                SaveSessions();
-            }
         }
         catch (Exception ex)
         {
@@ -1154,7 +1163,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     // ── PRIVATE ──────────────────────────────────────────────────────────────
 
     /// <summary>Si este arranque sigue siendo el vigente: nadie lo ha detenido ni sustituido.</summary>
-    private static bool StartStillWanted(StreamSession session, int generation) =>
+    private bool StartStillWanted(StreamSession session, int generation) =>
+        _sessions.TryGetValue(session.Id, out var registered) && ReferenceEquals(registered, session) &&
         Volatile.Read(ref session.LifecycleGeneration) == generation &&
         session.State == SessionState.Starting;
 
@@ -1163,14 +1173,22 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     /// conocía en ese momento; aquí se cierra lo que apareció después (la sesión de Windows
     /// recién creada, su cliente RDP, el Sunshine lanzado).
     /// </summary>
-    private void CleanUpAbandonedStart(StreamSession session, uint rdpId, int freeRdpPid)
+    private void CleanUpAbandonedStart(StreamSession session, uint rdpId, int freeRdpPid,
+                                       RdpSessionCreator.RdpLogonBinding? binding = null)
     {
-        if (_sunshine.TryRemove(session.Id, out var stale))
+        RevokeCapture(session);
+        try { StopTrackedSunshine(session); }
+        catch (Exception ex)
         {
-            try { stale.Stop(); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] Aviso al parar Sunshine de un arranque abandonado: {ex.Message}", session.Id); }
+            if (rdpId > 0)
+            {
+                session.RdpSessionId = rdpId;
+                session.RdpLogon = binding;
+                session.FreeRdpPid = freeRdpPid;
+            }
+            RetainStreamingStopFailure(session, ex);
+            return;
         }
-        session.SunshinePid = 0;
 
         if (session.Local)   // el escritorio del usuario no se cierra
         {
@@ -1180,9 +1198,21 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
         if (rdpId > 0)
         {
-            try { StreamProfileSetup.LogoffSession(rdpId); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] Aviso al cerrar la sesión Windows {rdpId}: {ex.Message}", session.Id); }
-            if (session.RdpSessionId == rdpId) session.RdpSessionId = 0;
+            if (!RdpSessionCreator.LogoffBoundSession(rdpId, binding, TimeSpan.FromSeconds(30)))
+            {
+                session.RdpSessionId = rdpId;
+                session.RdpLogon = binding;
+                session.FreeRdpPid = freeRdpPid;
+                session.ErrorMessage = "[RDP] Abandoned start could not safely close the Windows session.";
+                session.State = SessionState.Error;
+                Logger.Warning(session.ErrorMessage, session.Id);
+                return;
+            }
+            if (session.RdpSessionId == rdpId)
+            {
+                session.RdpSessionId = 0;
+                session.RdpLogon = null;
+            }
         }
         if (freeRdpPid > 0)
         {
@@ -1208,6 +1238,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     {
         Logger.SetSessionContext(session.Id);
         uint startedRdpId = 0;
+        RdpSessionCreator.RdpLogonBinding? startedBinding = null;
         int  startedClientPid = 0;
         try
         {
@@ -1216,6 +1247,25 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                 Logger.Log($"[{session.Name}] Inicio abandonado antes de empezar (llegó otra orden).", session.Id);
                 return;
             }
+
+            if (!session.Local && !session.IsComposite && session.RdpSessionId != 0)
+                throw new InvalidOperationException("An earlier Windows session still requires cleanup.");
+            // Restart enters this path directly. Recheck reservations before any
+            // desktop or process side effects, including persisted conflicts.
+            EnsurePortsAvailable(session, _sessions.Values);
+            lock (session.LifecycleLock) session.SunshineRecovery.Reset();
+
+            // Ordinary builds remain gated. A separate qualification build can
+            // exercise the admitted path, never composite or automatic capture.
+            bool labCapture = AllowsLabCapture(session);
+            if (session.IsComposite || IsRemoteIddCapture(session) || UsesRemoteIdd(session))
+            {
+                if (!labCapture) throw new InvalidOperationException(SunshineManager.PrivilegedCaptureUnavailable);
+            }
+
+            if (session.StreamProtocol != StreamProtocol.Moonlight)
+                throw new InvalidOperationException("The requested transport is not available in the current verified Apollo payload.");
+            ApolloPayload.ValidateTemplate(ApolloPayload.Root);
 
             if (session.Local)
             {
@@ -1239,8 +1289,9 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                 // Aislamiento nativo: usuario local dedicado con contraseña rotada.
                 // Si el modo efímero dejó un perfil sin borrar (p.ej. servicio
                 // reiniciado a mitad), intentarlo ahora antes de re-logar.
-                if (session.IsolatedEphemeral)
-                    IsolatedUserManager.TryDeleteProfile(session.GetIsolatedUser(), out _);
+                if (session.IsolatedEphemeral &&
+                    !IsolatedUserManager.TryDeleteProfile(session.GetIsolatedUser(), out var profileError))
+                    throw new InvalidOperationException($"Ephemeral profile cleanup incomplete: {profileError}");
 
                 var creds = IsolatedUserManager.EnsureUser(session.GetIsolatedUser(), session.Name);
                 ShutdownRight.SetForUser(creds.Username, canShutdown);   // antes del inicio de sesión: va en el token
@@ -1279,16 +1330,18 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
 
             startedRdpId     = rdpId;
             startedClientPid = freeRdpPid;
+            startedBinding = RdpSessionCreator.CaptureLogonBinding(user, rdpId);
 
             // Stop() pudo haber sido llamado mientras esperábamos la sesión RDP. Quien detuvo no
             // conocía aún esta sesión de Windows: se cierra aquí, o quedaría abierta sin dueño.
             if (!StartStillWanted(session, generation))
             {
                 Logger.Log($"[{session.Name}] Inicio abortado (sesión detenida durante la creación RDP).", session.Id);
-                CleanUpAbandonedStart(session, rdpId, freeRdpPid);
+                CleanUpAbandonedStart(session, rdpId, freeRdpPid, startedBinding);
                 return;
             }
 
+            session.RdpLogon = startedBinding;
             session.RdpSessionId = rdpId;
             session.FreeRdpPid   = freeRdpPid;
 
@@ -1319,14 +1372,14 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             }
             if (session.Isolated)
             {
-                IsolatedSessionPolicy.Apply(user.Username, session.Id, canShutdown);
-                SteamIsolation.PrepareSession(rdpId, user.Username, session.Id);
+                IsolatedSessionPolicy.Apply(user.Username, startedBinding, session.Id, canShutdown);
+                SteamIsolation.PrepareSession(startedBinding, user.Username, session.Id);
             }
             else if (session.UseStreamProfile)
             {
                 Logger.Log($"[{session.Name}] Configurando perfil de stream independiente...", session.Id);
-                profileOverrides = StreamProfileSetup.BuildOverrides(rdpId);
-                StreamProfileSetup.RestartExplorer(rdpId, profileOverrides);
+                profileOverrides = StreamProfileSetup.BuildOverrides(startedBinding);
+                StreamProfileSetup.RestartExplorer(startedBinding, profileOverrides);
             }
 
             RdpSessionCreator.ApplyDisplayFrequency(rdpId, session.RdpFrameRate);
@@ -1337,6 +1390,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             RdpSessionCreator.WaitForSessionUnlocked(rdpId);
 
             session.StartPhase = "sunshine";
+            RdpSessionCreator.RequireBoundLogon(session.RdpLogon, rdpId);
+            if (labCapture) PrepareLabCapture(session, generation, startedBinding);
             EnsureSunshineInstance(session, user.Domain, user.Username);
             var mgr = GetOrCreateSunshineManager(session, profileOverrides);
             var sunshineResult = mgr.EnsureRunning(rdpId);
@@ -1348,7 +1403,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             if (!StartStillWanted(session, generation))
             {
                 Logger.Log($"[{session.Name}] Inicio abortado (sesión detenida durante el lanzamiento de Sunshine).", session.Id);
-                CleanUpAbandonedStart(session, rdpId, freeRdpPid);
+                CleanUpAbandonedStart(session, rdpId, freeRdpPid, startedBinding);
                 return;
             }
 
@@ -1378,7 +1433,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             else
             {
                 Logger.Log($"[{session.Name}] Inicio abortado (sesión detenida al terminar el arranque).", session.Id);
-                CleanUpAbandonedStart(session, rdpId, freeRdpPid);
+                CleanUpAbandonedStart(session, rdpId, freeRdpPid, startedBinding);
             }
         }
         catch (Exception ex)
@@ -1389,19 +1444,21 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
                 failed = StartStillWanted(session, generation);
                 if (failed)
                 {
+                    if (startedRdpId != 0 && session.RdpSessionId == 0)
+                    {
+                        session.RdpSessionId = startedRdpId;
+                        session.RdpLogon = startedBinding;
+                        session.FreeRdpPid = startedClientPid;
+                    }
                     session.State        = SessionState.Error;
                     session.ErrorMessage = ex.Message;
                     session.FailedPhase  = session.StartPhase ?? (session.Local ? "sunshine" : "user");
                 }
             }
+            RevokeCapture(session);
             Logger.Error($"[{session.Name}] Error al iniciar: {ex.Message}", session.Id);
-            if (failed && ex is NoConsoleUserException && session.Enabled)
-            {
-                _awaitingConsoleUser[session.Id] = 0;
-                Logger.Log($"[{session.Name}] Se arrancará cuando alguien inicie sesión en Windows.", session.Id);
-            }
             // Detenida mientras arrancaba: el fallo es consecuencia de eso; se recoge lo que quedara.
-            if (!failed) CleanUpAbandonedStart(session, startedRdpId, startedClientPid);
+            if (!failed) CleanUpAbandonedStart(session, startedRdpId, startedClientPid, startedBinding);
         }
         finally
         {
@@ -1417,7 +1474,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     private void StartLocal(StreamSession session, int generation)
     {
         if (!ConsoleSession.TryGetUser(out var consoleId, out var domain, out var username))
-            throw new NoConsoleUserException(RequestCulture.T("error.noConsoleUser"));
+            throw new Exception(RequestCulture.T("error.noConsoleUser"));
 
         Logger.Log($"[{session.Name}] Sesión local: escritorio de '{domain}\\{username}' (sesión de Windows {consoleId}).", session.Id);
         session.RdpSessionId = consoleId;
@@ -1451,27 +1508,38 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             OpenStreamMS.Services.Extensions.ExtensionEvent.SessionStart, HookContextFor(session, $"{domain}\\{username}"));
     }
 
+    internal string? GetSunshineCertificatePin(Guid sessionId) =>
+        _sunshine.TryGetValue(sessionId, out var manager) ? manager.CertificatePin : null;
+
     private SunshineManager GetOrCreateSunshineManager(StreamSession session,
         Dictionary<string, string>? profileOverrides = null) =>
         _sunshine.GetOrAdd(session.Id, _ =>
         {
-            AdoptStreamProtocolFromSunshine(session);
             AdoptGamepadTypeFromSunshine(session);
-            if (session.WebRtcEnabled && !SupportsWebRtc(session))
-                Logger.Warning($"[{session.Name}] El protocolo incluye WebRTC pero el Sunshine configurado no lo soporta " +
-                               "(usa la build de sunshine-webrtc); solo funcionará Moonlight.", session.Id);
             EnsureSunshineCredentials(session, session.RotateSunshineCredentials);
             profileOverrides ??= BuildProfileOverridesForProcessLaunch(session);
-            return new SunshineManager(
+            var admission = session.CaptureAdmission;
+            if ((IsRemoteIddCapture(session) || UsesRemoteIdd(session)) &&
+                (admission is null || !AllowsLabCapture(session) || !admission.IsLive))
+                throw new InvalidOperationException(SunshineManager.PrivilegedCaptureUnavailable);
+            var config = BuildSunshineConfig(session);
+            if (admission is not null)
+                config = config with { Capture = "remoteidd", AdapterName = _defaultConfig.RemoteIddLabAdapterName, OutputName = null };
+            var manager = new SunshineManager(
                 GetSunshineInstanceExe(session.Id),
-                session.VddEnabled,
-                BuildSunshineConfig(session),
+                session.Local && session.VddEnabled,
+                config,
                 new SunshineConfigurator.SunshineCredentials(session.SunshineAuthUser, session.SunshineAuthPass),
                 profileOverrides,
                 GetSunshineStatePersistPath(session.Id),
                 GetSunshineStateAliasPath(session),
-                runAsSystem: UsesRemoteIdd(session),
+                runAsSystem: false,
                 uniqueIdTaken: id => UniqueIdTakenByOther(session.Id, id));
+            if (!session.Local && !session.IsComposite)
+                manager.BindExpectedLogon(session.RdpLogon ??
+                    throw new InvalidOperationException("No original isolated logon binding."));
+            if (admission is not null) manager.BindCaptureAdmission(admission);
+            return manager;
         });
 
     /// <summary>
@@ -1483,7 +1551,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     private static string GetSunshineStatePersistPath(Guid sessionId) =>
         Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            "OpenStreamMS", "state", sessionId.ToString(), "sunshine_state.json");
+            "OpenStreamMS", "apollo-state", sessionId.ToString(), "sunshine_state.json");
 
     /// <summary>
     /// Ruta alternativa independiente del Guid. Si una sesion se elimina y se crea
@@ -1493,7 +1561,7 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     private static string GetSunshineStateAliasPath(StreamSession session) =>
         Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            "OpenStreamMS", "state-index", BuildSunshineStateKey(session), "sunshine_state.json");
+            "OpenStreamMS", "apollo-state-index", BuildSunshineStateKey(session), "sunshine_state.json");
 
     private static string BuildSunshineStateKey(StreamSession session)
     {
@@ -1515,7 +1583,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         if (!session.UseStreamProfile || session.Isolated || session.RdpSessionId == 0)
             return null;
 
-        return StreamProfileSetup.BuildOverrides(session.RdpSessionId);
+        return StreamProfileSetup.BuildOverrides(session.RdpLogon ??
+            throw new InvalidOperationException("A retained Windows logon is required for profile overrides."));
     }
 
     /// <summary>
@@ -1549,21 +1618,21 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     public void ResetSunshineCredentials(Guid id)
     {
         var session = RequireSession(id);
-        session.SunshineAuthUser = "";
-        session.SunshineAuthPass = "";
-        session.SunshinePid = 0;
-
-        // Matar la Sunshine en curso: si la dejamos viva con las creds viejas, el
-        // siguiente intento vuelve a dar 401 y entramos en un bucle. El monitor la
-        // relanzará (con state.json recién escrito) en cuestión de segundos.
-        if (_sunshine.TryRemove(id, out var mgr))
+        lock (session.LifecycleLock)
         {
-            try { mgr.Stop(); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] Aviso al parar Sunshine durante reset de creds: {ex.Message}", id); }
+            if (session.State is SessionState.Starting or SessionState.Stopping)
+                throw new InvalidOperationException("Cannot rotate Apollo credentials during a session transition.");
+            try { StopTrackedSunshine(session); }
+            catch (Exception ex)
+            {
+                RetainStreamingStopFailure(session, ex);
+                throw;
+            }
+            session.SunshineAuthUser = "";
+            session.SunshineAuthPass = "";
+            SaveSessions();
+            Logger.Log($"[{session.Name}] Credenciales Apollo reseteadas; el proceso anterior está detenido.", id);
         }
-
-        SaveSessions();
-        Logger.Log($"[{session.Name}] Credenciales Sunshine reseteadas; Sunshine detenido, se relanzará automáticamente.", id);
     }
 
     private static SunshineConfigurator.SunshineConfig BuildSunshineConfig(StreamSession s) =>
@@ -1573,26 +1642,15 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             Capture:                  EffectiveCapture(s),
             Encoder:                  s.Encoder,
             OutputName:               s.OutputName,
-            OriginWebUiAllowed:       s.OriginWebUiAllowed,
+            OriginWebUiAllowed:       "pc",
             // Sin audio_sink → Sunshine usa el default de la sesión RDP donde corre.
             // Con el audio redirigido (mstsc, o FreeRDP /audio-mode:redirect), es "Remote Audio"
             // (endpoint que crea Windows para el redirect). Loopback ahí captura el
             // source del juego.
             AudioSink: null,
-            // Las claves WebRTC solo se escriben para la build de sunshine-webrtc: un Sunshine sin
-            // el parche las rechazaría con avisos de opción desconocida en su log.
-            StreamProtocol:           SupportsWebRtc(s) ? s.StreamProtocol.ToConfigValue() : null,
-            WebRtcPort:               SupportsWebRtc(s) ? s.WebRtcPort : 0,
-            WebRtcMediaPortMin:       SupportsWebRtc(s) ? s.WebRtcMediaPortMin : 0,
-            WebRtcMediaPortMax:       SupportsWebRtc(s) ? s.WebRtcMediaPortMax : 0,
+            ExternalDisplay:          !s.Local,
             MinLogLevel:              SunshineConfigurator.ToSunshineLogLevel(Logger.Threshold),
             Gamepad:                  s.GamepadType);
-
-    /// <summary>
-    /// Sesiones con Sunshine arrancando o activo, cuyos puertos están ocupados.
-    /// </summary>
-    private IEnumerable<StreamSession> ActiveSessions() =>
-        _sessions.Values.Where(s => s.State is SessionState.Starting or SessionState.Running);
 
     /// <summary>
     /// Lanza <see cref="InvalidOperationException"/> si los puertos de <paramref name="session"/> no son
@@ -1600,36 +1658,16 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     /// </summary>
     private static void EnsurePortsAvailable(StreamSession session, IEnumerable<StreamSession> others)
     {
+        if (session.StreamProtocol != StreamProtocol.Moonlight)
+            throw new InvalidOperationException("The requested transport is not available in the current verified Apollo payload.");
         var problem = SunshinePorts.Validate(session) ?? SunshinePorts.FindConflict(session, others);
         if (problem is not null)
             throw new InvalidOperationException(problem);
     }
 
     private static string PortSignature(StreamSession s) =>
-        $"{s.StreamProtocol}|{s.SunshineStreamPort}|{s.WebRtcPort}|{s.WebRtcMediaPortMin}|{s.WebRtcMediaPortMax}";
+        $"{s.StreamProtocol}|{s.SunshineStreamPort}";
 
-    private static void WriteStreamProtocolToInstance(StreamSession session)
-    {
-        if (!SupportsWebRtc(session)) return;
-        try
-        {
-            SunshineConfigurator.SetConfigValues(GetSunshineInstanceExe(session.Id),
-                new Dictionary<string, string>
-                {
-                    [SunshineConfigurator.StreamProtocolKey] = session.StreamProtocol.ToConfigValue(),
-                });
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[{session.Name}] No se pudo escribir stream_protocol en sunshine.conf: {ex.Message}", session.Id);
-        }
-    }
-
-    /// <summary>
-    /// El interruptor de protocolo del panel de Sunshine guarda <c>stream_protocol</c> en su
-    /// <c>sunshine.conf</c>. Antes de relanzar Sunshine, OpenStreamMS adopta ese valor si difiere
-    /// del suyo (el último cambio gana), salvo que choque con los puertos de otra sesión activa.
-    /// </summary>
     /// <summary>
     /// El tipo de mando también se puede cambiar desde el panel de Sunshine: si su sunshine.conf
     /// dice otro, gana ese (es el último que se tocó, porque el panel de OpenStreamMS lo escribe
@@ -1670,48 +1708,6 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         {
             Logger.Warning($"[{session.Name}] No se pudo escribir el tipo de mando en sunshine.conf: {ex.Message}", session.Id);
         }
-    }
-
-    private void AdoptStreamProtocolFromSunshine(StreamSession session)
-    {
-        var exe = GetSunshineInstanceExe(session.Id);
-        if (!File.Exists(exe)) return;
-
-        string? value;
-        try { value = SunshineConfigurator.ReadConfigValue(exe, SunshineConfigurator.StreamProtocolKey); }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[{session.Name}] No se pudo leer stream_protocol de sunshine.conf: {ex.Message}", session.Id);
-            return;
-        }
-
-        if (!StreamProtocolExtensions.TryParseConfigValue(value, out var protocol) ||
-            protocol == session.StreamProtocol)
-            return;
-
-        var candidate = new StreamSession
-        {
-            Id                 = session.Id,
-            Name               = session.Name,
-            SunshineStreamPort = session.SunshineStreamPort,
-            StreamProtocol     = protocol,
-            WebRtcPort         = session.WebRtcPort,
-            WebRtcMediaPortMin = session.WebRtcMediaPortMin,
-            WebRtcMediaPortMax = session.WebRtcMediaPortMax,
-        };
-        var problem = SunshinePorts.Validate(candidate) ??
-                      SunshinePorts.FindConflict(candidate, ActiveSessions());
-        if (problem is not null)
-        {
-            Logger.Warning($"[{session.Name}] Se ignora stream_protocol={value} del panel de Sunshine: {problem}", session.Id);
-            return;
-        }
-
-        Logger.Log($"[{session.Name}] Protocolo cambiado desde el panel de Sunshine: " +
-                   $"{session.StreamProtocol.ToConfigValue()} -> {protocol.ToConfigValue()}.", session.Id);
-        session.StreamProtocol = protocol;
-        SaveSessions();
-        AddFirewallRule(session);
     }
 
     private static string? NullIfBlank(string? s)
@@ -1773,40 +1769,26 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     };
 
     private static string GetSunshineInstanceDir(Guid sessionId) =>
-        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sessions", sessionId.ToString(), "Sunshine");
+        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "sessions", sessionId.ToString(), "Apollo");
 
     private static string GetSunshineInstanceExe(Guid sessionId) =>
-        Path.Combine(GetSunshineInstanceDir(sessionId), "sunshine.exe");
+        Path.Combine(GetSunshineInstanceDir(sessionId), ApolloPayload.ExecutableName);
 
-    private static void EnsureSunshineInstance(StreamSession session,
+    private void EnsureSunshineInstance(StreamSession session,
                                                string effectiveDomain, string effectiveUsername)
     {
         var instanceDir = GetSunshineInstanceDir(session.Id);
-        var instanceExe = GetSunshineInstanceExe(session.Id);
+        // Secure an existing instance before any privileged binary refresh, not after it.
+        // A missing instance is created below and secured before it can be launched.
+        bool existingInstance = Directory.Exists(instanceDir);
+        if (!existingInstance) Directory.CreateDirectory(instanceDir);
+        GrantSunshineInstanceWriteAccess(instanceDir, effectiveDomain, effectiveUsername, session.Id);
 
-        if (!File.Exists(instanceExe))
-        {
-            var templateDir = Path.GetDirectoryName(session.SunshineExePath)!;
-            if (!Directory.Exists(templateDir))
-                throw new DirectoryNotFoundException($"Directorio de Sunshine no encontrado: {templateDir}");
-
-            Logger.Log($"[{session.Name}] Copiando Sunshine a instancia propia: {instanceDir}", session.Id);
-            CopyDirectory(templateDir, instanceDir);
-            RemoveTemplateIdentity(instanceDir, session);
-        }
-        else if (TemplateChanged(session.SunshineExePath, instanceExe))
-        {
-            // Plantilla actualizada (p.ej. sustituida por la build de sunshine-webrtc): refrescar
-            // binarios y assets de la instancia sin tocar config/ (conf, estado, pareos, logs).
-            Logger.Log($"[{session.Name}] La plantilla de Sunshine cambió; actualizando la instancia: {instanceDir}", session.Id);
-            try { CopyDirectory(Path.GetDirectoryName(session.SunshineExePath)!, instanceDir, skipTopLevelDir: "config"); }
-            catch (Exception ex) { Logger.Warning($"[{session.Name}] No se pudo actualizar la instancia de Sunshine: {ex.Message}", session.Id); }
-        }
-        else
-        {
-            Logger.Log($"[{session.Name}] Instancia de Sunshine ya existe en: {instanceDir}", session.Id);
-            SyncSunshineInstanceBinaries(session, instanceDir, instanceExe);
-        }
+        var payload = ApolloPayload.ValidateTemplate(ApolloPayload.Root);
+        // A new dedicated directory prevents old standalone backend binaries from being reused.
+        // Refresh only verified source files. Never continue after a partial update.
+        CopyDirectory(ApolloPayload.Root, instanceDir, skipTopLevelDir: "config");
+        ApolloPayload.ValidateFiles(instanceDir, payload, instance: true);
 
         // El instance dir hereda los ACL restrictivos de Program Files (Usuarios=RX).
         // Sunshine corre como el usuario de sesión (no elevado) y necesita escribir
@@ -1820,31 +1802,6 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
     }
 
     /// <summary>
-    /// Quita de una instancia recién copiada lo que identifica a la plantilla: si alguien la
-    /// arrancó, su config\ trae el uniqueid, el certificado, los pareos y los logs de ese
-    /// Sunshine. Todas las sesiones lo heredaban y Moonlight las veía como un solo equipo.
-    /// Sunshine lo genera de nuevo al arrancar.
-    /// </summary>
-    private static void RemoveTemplateIdentity(string instanceDir, StreamSession session)
-    {
-        var configDir = Path.Combine(instanceDir, "config");
-        if (!Directory.Exists(configDir)) return;
-        try
-        {
-            foreach (var name in new[] { "sunshine_state.json", "webrtc_tv_clients.json" })
-                File.Delete(Path.Combine(configDir, name));
-            foreach (var log in Directory.GetFiles(configDir, "sunshine.log*"))
-                File.Delete(log);
-            var credentials = Path.Combine(configDir, "credentials");
-            if (Directory.Exists(credentials)) Directory.Delete(credentials, recursive: true);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[{session.Name}] No se pudo limpiar el estado copiado de la plantilla de Sunshine: {ex.Message}", session.Id);
-        }
-    }
-
-    /// <summary>
     /// true si otra sesión ya usa ese uniqueid de Sunshine (mira el sunshine_state.json de
     /// su instancia).
     /// </summary>
@@ -1853,73 +1810,6 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             string.Equals(SunshineManager.ReadUniqueId(
                               Path.Combine(GetSunshineInstanceDir(other), "config", "sunshine_state.json")),
                           uniqueId, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>true si el sunshine.exe de la plantilla no es el mismo que el de la instancia.</summary>
-    private static bool TemplateChanged(string templateExe, string instanceExe)
-    {
-        try
-        {
-            var template = new FileInfo(templateExe);
-            var instance = new FileInfo(instanceExe);
-            return template.Exists && instance.Exists &&
-                   (template.Length != instance.Length || template.LastWriteTimeUtc != instance.LastWriteTimeUtc);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Si el Sunshine de plantilla (el integrado o el configurado) tiene otra version que
-    /// la instancia de la sesion, recopia los binarios y assets. <c>config/</c> (conf,
-    /// state con los pareos Moonlight, credenciales, apps.json, logs) NO se toca.
-    /// assets/web se limpia antes: sus ficheros llevan hash en el nombre y si no quedarian
-    /// restos de la version anterior.
-    /// </summary>
-    private static void SyncSunshineInstanceBinaries(StreamSession session, string instanceDir, string instanceExe)
-    {
-        var templateDir = Path.GetDirectoryName(session.SunshineExePath)!;
-        var templateExe = Path.Combine(templateDir, "sunshine.exe");
-        if (!File.Exists(templateExe) ||
-            string.Equals(Path.GetFullPath(templateDir).TrimEnd('\\'),
-                          Path.GetFullPath(instanceDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-            return;
-
-        var templateVer = System.Diagnostics.FileVersionInfo.GetVersionInfo(templateExe).FileVersion ?? "";
-        var instanceVer = System.Diagnostics.FileVersionInfo.GetVersionInfo(instanceExe).FileVersion ?? "";
-        if (templateVer == instanceVer && new FileInfo(templateExe).Length == new FileInfo(instanceExe).Length)
-            return;
-
-        Logger.Log($"[{session.Name}] Actualizando Sunshine de la instancia: {instanceVer} → {templateVer} " +
-                   "(se conserva config/: pareos, credenciales y ajustes).", session.Id);
-        try
-        {
-            var webDir = Path.Combine(instanceDir, "assets", "web");
-            if (Directory.Exists(webDir))
-                Directory.Delete(webDir, recursive: true);
-
-            // sunshine.exe el ultimo: es la marca de version, asi una copia a medias se
-            // reintenta en el proximo arranque en vez de quedar "igualada".
-            var files = Directory.GetFiles(templateDir, "*", SearchOption.AllDirectories)
-                                 .OrderBy(f => string.Equals(f, templateExe, StringComparison.OrdinalIgnoreCase));
-            foreach (var file in files)
-            {
-                var rel = Path.GetRelativePath(templateDir, file);
-                if (rel.StartsWith("config" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var dst = Path.Combine(instanceDir, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-                File.Copy(file, dst, overwrite: true);
-            }
-        }
-        catch (Exception ex)
-        {
-            // Tipicamente un sunshine.exe huerfano bloqueando ficheros. Se sigue con lo
-            // que haya: la comparacion de version reintentara en el proximo arranque.
-            Logger.Warning($"[{session.Name}] No se pudo actualizar Sunshine de la instancia: {ex.Message}", session.Id);
-        }
-    }
 
     /// <summary>
     /// Permisos de la instancia de Sunshine de una sesión:
@@ -1944,6 +1834,10 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         try
         {
             var user = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
+            var root = new DirectoryInfo(dir);
+            for (DirectoryInfo? ancestor = root; ancestor is not null; ancestor = ancestor.Parent)
+                if (ancestor.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException($"Refusing a reparse point in the Sunshine instance path: {ancestor.FullName}");
             const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
 
             var top = new DirectorySecurity();
@@ -1960,6 +1854,8 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
             ResetToInherited(new DirectoryInfo(dir), configDir);
 
             var config = Directory.CreateDirectory(configDir);
+            if (config.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Refusing a reparse point at the Sunshine config directory.");
             var cs = new DirectorySecurity();
             cs.SetAccessRuleProtection(isProtected: false, preserveInheritance: true);
             cs.AddAccessRule(new FileSystemAccessRule(user,
@@ -1971,19 +1867,21 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         catch (Exception ex)
         {
             Logger.Warning($"[SessionService] No se pudieron ajustar los permisos de '{account}' en {dir}: {ex.Message}", sessionId);
+            throw new InvalidOperationException("Could not secure the Sunshine instance; refusing to launch or refresh it.", ex);
         }
     }
 
     /// <summary>
     /// Quita los permisos explícitos (p. ej. el Modificar que se daba antes al usuario en todo
     /// el árbol) para que cada elemento herede de su carpeta. No entra en <paramref name="skipDir"/>
-    /// ni sigue junctions o enlaces.
+    /// y rechaza junctions o enlaces en el árbol que se está protegiendo.
     /// </summary>
     private static void ResetToInherited(DirectoryInfo parent, string skipDir)
     {
         foreach (var entry in parent.EnumerateFileSystemInfos())
         {
-            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"Refusing a reparse point in the Sunshine instance: {entry.FullName}");
             if (entry is DirectoryInfo sub)
             {
                 if (string.Equals(sub.FullName.TrimEnd('\\'), skipDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
@@ -2002,111 +1900,64 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         }
     }
 
-    /// <summary>
-    /// Abre en el firewall de Windows los puertos de los protocolos activos de la sesión y cierra
-    /// los del resto:
-    /// <list type="bullet">
-    /// <item>Moonlight: TCP+UDP <c>streamPort-5 .. streamPort+21</c> (HTTPS -5, HTTP, vídeo/control/audio
-    /// +9..+11, micrófono +13, RTSP +21). El panel (+1) queda dentro pero solo escucha en localhost:
-    /// OpenStreamMS hace de reverse proxy.</item>
-    /// <item>WebRTC: TCP <c>WebRtcPort</c> (señalización) y UDP <c>8000</c> (descubrimiento de TVs) más el
-    /// rango de media.</item>
-    /// </list>
-    /// </summary>
-    private static void AddFirewallRule(StreamSession session)
+    // The service creates only explicitly scoped rules; failures prevent startup.
+    private void AddFirewallRule(StreamSession session) =>
+        StreamingFirewall.Apply(session, _defaultConfig, GetSunshineInstanceExe(session.Id));
+
+    private static void RemoveFirewallRule(Guid sessionId) => StreamingFirewall.Remove(sessionId);
+
+    // Nunca copiar la identidad de la plantilla: evitar que otra sesión reciba sus
+    // claves privadas, pareos o logs, incluso si la copia se interrumpe.
+    internal static bool SkipSunshineTemplatePath(string relative, string? skipTopLevelDir = null)
     {
-        var name = FirewallRuleName(session.Id);
-        try
-        {
-            RemoveFirewallRule(session.Id);
-            var opened = new List<string>();
-
-            if (session.MoonlightEnabled)
-            {
-                var range = SunshinePorts.MoonlightFirewallRange(session.SunshineStreamPort).ToString();
-                RunNetsh($"advfirewall firewall add rule name=\"{name} (TCP)\" dir=in action=allow protocol=TCP localport={range} profile=any");
-                RunNetsh($"advfirewall firewall add rule name=\"{name} (UDP)\" dir=in action=allow protocol=UDP localport={range} profile=any");
-                opened.Add($"Moonlight {range} TCP+UDP");
-            }
-
-            if (session.WebRtcEnabled)
-            {
-                var media = new PortRange(session.WebRtcMediaPortMin, session.WebRtcMediaPortMax);
-                var udp   = $"{SunshinePorts.WebRtcDiscoveryPort},{media}";
-                RunNetsh($"advfirewall firewall add rule name=\"{name} WebRTC (TCP)\" dir=in action=allow protocol=TCP localport={session.WebRtcPort} profile=any");
-                RunNetsh($"advfirewall firewall add rule name=\"{name} WebRTC (UDP)\" dir=in action=allow protocol=UDP localport={udp} profile=any");
-                opened.Add($"WebRTC TCP {session.WebRtcPort}, UDP {udp}");
-            }
-
-            Logger.Log($"[Sunshine] Firewall ({session.StreamProtocol.ToConfigValue()}): {string.Join("; ", opened)} ({session.Id})");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[Sunshine] No se pudo añadir regla de firewall: {ex.Message}");
-        }
-    }
-
-    private static void RemoveFirewallRule(Guid sessionId)
-    {
-        var name = FirewallRuleName(sessionId);
-        try
-        {
-            RunNetsh($"advfirewall firewall delete rule name=\"{name} (TCP)\"");
-            RunNetsh($"advfirewall firewall delete rule name=\"{name} (UDP)\"");
-            RunNetsh($"advfirewall firewall delete rule name=\"{name} WebRTC (TCP)\"");
-            RunNetsh($"advfirewall firewall delete rule name=\"{name} WebRTC (UDP)\"");
-            RunNetsh($"advfirewall firewall delete rule name=\"{name}\""); // legacy pre-rango
-        }
-        catch { }
-    }
-
-    private static string FirewallRuleName(Guid sessionId) => $"OpenStreamMS - Sunshine {sessionId}";
-
-    private static void RunNetsh(string args)
-    {
-        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("netsh.exe", args)
-        {
-            UseShellExecute = false,
-            CreateNoWindow  = true,
-        });
-        p?.WaitForExit(5_000);
+        var parts = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return false;
+        if (string.Equals(parts[0], skipTopLevelDir, StringComparison.OrdinalIgnoreCase)) return true;
+        if (parts.Length < 2 || !string.Equals(parts[0], "config", StringComparison.OrdinalIgnoreCase)) return false;
+        return string.Equals(parts[1], "credentials", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(parts[1], "sunshine_state.json", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(parts[1], "webrtc_tv_clients.json", StringComparison.OrdinalIgnoreCase) ||
+               parts[1].StartsWith("sunshine.log", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void CopyDirectory(string src, string dst, string? skipTopLevelDir = null)
     {
-        bool Skipped(string relative) =>
-            skipTopLevelDir is not null &&
-            (string.Equals(relative, skipTopLevelDir, StringComparison.OrdinalIgnoreCase) ||
-             relative.StartsWith(skipTopLevelDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
-
-        Directory.CreateDirectory(dst);
-        foreach (var dir in Directory.GetDirectories(src, "*", SearchOption.AllDirectories))
+        void CopyTree(DirectoryInfo source, string destination)
         {
-            var relative = Path.GetRelativePath(src, dir);
-            if (!Skipped(relative))
-                Directory.CreateDirectory(Path.Combine(dst, relative));
+            if (source.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"Refusing a reparse point in the Sunshine template: {source.FullName}");
+            Directory.CreateDirectory(destination);
+            foreach (var entry in source.EnumerateFileSystemInfos())
+            {
+                var relative = Path.GetRelativePath(src, entry.FullName);
+                if (SkipSunshineTemplatePath(relative, skipTopLevelDir)) continue;
+                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw new IOException($"Refusing a reparse point in the Sunshine template: {entry.FullName}");
+                var target = Path.Combine(destination, entry.Name);
+                if (entry is DirectoryInfo directory)
+                    CopyTree(directory, target);
+                else
+                {
+                    File.Copy(entry.FullName, target, overwrite: true);
+                    // Preserve the source timestamp.
+                    File.SetLastWriteTimeUtc(target, entry.LastWriteTimeUtc);
+                }
+            }
         }
-        foreach (var file in Directory.GetFiles(src, "*", SearchOption.AllDirectories))
-        {
-            var relative = Path.GetRelativePath(src, file);
-            if (Skipped(relative)) continue;
-            var target = Path.Combine(dst, relative);
-            File.Copy(file, target, overwrite: true);
-            // Conservar la fecha de la plantilla: TemplateChanged compara tamaño y fecha.
-            File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(file));
-        }
+        CopyTree(new DirectoryInfo(src), dst);
     }
 
     private StreamSession RequireSession(Guid id) =>
         _sessions.TryGetValue(id, out var s) ? s
         : throw new KeyNotFoundException(RequestCulture.T("error.request"));
 
-    private string ResolveExePath(string? path)
+    private static string ResolveExePath(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path))
-            return _defaultConfig.SunshineExePath;
-        return Path.IsPathRooted(path) ? path
-            : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, path);
+        if (!string.IsNullOrWhiteSpace(path) &&
+            !string.Equals(Path.GetFullPath(path), ApolloPayload.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Only the installed Apollo backend is supported.");
+        return ApolloPayload.ExecutablePath;
     }
 
     // ── DTO de persistencia (solo uso interno) ────────────────────────────────
@@ -2145,10 +1996,9 @@ bool active = session.State is SessionState.Starting or SessionState.Running;
         bool     IsolatedEphemeral = false,
         /// <summary>Protocolos de streaming. Null en sesiones anteriores a WebRTC = Moonlight.</summary>
         StreamProtocol? StreamProtocol = null,
-        /// <summary>Puertos WebRTC. 0 en sesiones anteriores a WebRTC: se asignan al cargar.</summary>
-        int      WebRtcPort = 0,
-        int      WebRtcMediaPortMin = 0,
-        int      WebRtcMediaPortMax = 0,
+        int WebRtcPort = 0,
+        int WebRtcMediaPortMin = 0,
+        int WebRtcMediaPortMax = 0,
         /// <summary>Sesión local: Sunshine en el escritorio físico, sin RDP.</summary>
         bool     Local = false,
         /// <summary>Usuario dedicado reutilizado de otra sesión. Null = el que sale del Id.</summary>

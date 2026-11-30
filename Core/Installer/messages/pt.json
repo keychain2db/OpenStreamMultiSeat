@@ -2,7 +2,7 @@
   "GroupService": "Serviço:",
   "TaskStartService": "Iniciar o serviço logo após a instalação",
   "IconComment": "Painel de controlo do OpenStreamMS",
-  "StatusInstallService": "A registar o serviço do Windows e a instalar controladores (ViGEmBus, HidHide)...",
+  "StatusInstallService": "A registar o serviço do Windows...",
   "StatusRemoveRemoteIdd": "A remover o controlador de ecrã anterior (RemoteIdd)...",
   "StatusInstallRemoteIdd": "A instalar o controlador de ecrã dos postos (RemoteIdd)...",
   "StatusStartService": "A iniciar o serviço...",

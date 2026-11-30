@@ -6,6 +6,10 @@ $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 # Hashes contrastados con los manifiestos de WinGet. No consultar releases/latest.
+# The compiler environment may shadow Windows PowerShell's built-in modules via PSModulePath.
+# Load these host modules by their PSHOME manifests before using hash and Authenticode cmdlets.
+Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
+Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -Force
 $dependencies = Get-Content (Join-Path $PSScriptRoot 'controller-dependencies.json') -Raw | ConvertFrom-Json
 foreach ($d in $dependencies) {
     $dest = Join-Path $OutDir $d.FileName

@@ -316,7 +316,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopAppProcesses(ExpandConstant('{app}'), True);
-  if FileExists(ExpandConstant('{app}\installer-files.json')) then
+  if FileExists(ExpandConstant('{app}\OpenStreamMS.exe')) then
   begin
     if not RunInstallerRecovery('recover-installer-upgrade') or
         not RunInstallerRecovery('discard-installer-upgrade') or
@@ -327,9 +327,7 @@ begin
       Exit;
     end;
     UpgradeSnapshotSaved := True;
-  end
-  else if FileExists(ExpandConstant('{app}\OpenStreamMS.exe')) then
-    Log('This upgrade has no rollback snapshot because the installed version has no verified payload inventory.');
+  end;
   Result := '';
 end;
 

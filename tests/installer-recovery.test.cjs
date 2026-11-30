@@ -31,7 +31,7 @@ test('snapshots precede replacement, verifies the installed payload and rolls ba
   assert.match(setup, /Source: "publish\\installer-files\.json"; DestName: "OpenStreamMS\.UpgradeInventory\.json"; Flags: dontcopy/);
   const prepare = setup.slice(setup.indexOf('function PrepareToInstall'), setup.indexOf('procedure CurStepChanged'));
   assert.ok(prepare.indexOf("RunInstallerRecovery('recover-installer-upgrade')") < prepare.indexOf("RunInstallerRecovery('save-installer-upgrade')"));
-  assert.match(prepare, /if FileExists\(ExpandConstant\('\{app\}\\installer-files\.json'\)\)[\s\S]*?UpgradeSnapshotSaved := True;/);
+  assert.match(prepare, /if FileExists\(ExpandConstant\('\{app\}\\OpenStreamMS\.exe'\)\)[\s\S]*?UpgradeSnapshotSaved := True;/);
   const postInstall = setup.slice(setup.indexOf('procedure CurStepChanged'), setup.indexOf('function GetCustomSetupExitCode'));
   assert.match(postInstall, /CurStep = ssPostInstall[\s\S]*?if not RunInstallerRecovery\('verify'\)[\s\S]*?if UpgradeSnapshotSaved[\s\S]*?RecoverInstallerUpgrade/);
   assert.match(postInstall, /CurStep = ssDone[\s\S]*?RunInstallerRecovery\('discard-installer-upgrade'\)/);
@@ -47,6 +47,6 @@ test('rollback refuses changes to the original uninstaller or uninstall registra
   assert.ok(recover.indexOf('VerifyUpgradePayload') < recover.indexOf('RequireUnchangedUninstallerFiles'));
   assert.ok(recover.indexOf('RetireUpgradeSnapshot') > recover.indexOf('InstalledPayload.Restore'));
   assert.match(recover, /RequireUnchangedUninstallerFiles\(source, target, ReadUninstallRegistration\(\)\)/);
-  assert.match(recovery, /InstalledPayload\.Snapshot\(root, pendingSnapshot, inventory, ReadUninstallRegistration\(\)\)/);
+  assert.match(recovery, /string uninstallRegistration = ReadUninstallRegistration\(\);\s+if \(File\.Exists\(Path\.Combine\(root, "installer-files\.json"\)\)\)\s+InstalledPayload\.Snapshot\(root, pendingSnapshot, inventory, uninstallRegistration\);\s+else\s+InstalledPayload\.SnapshotLegacy\(root, pendingSnapshot, inventory, uninstallRegistration\);/);
   assert.match(read('tests/OpenStreamMS.Tests/InstalledPayloadTests.cs'), /UpgradeRollbackRequiresUnchangedUninstallerFilesAndRegistration/);
 });

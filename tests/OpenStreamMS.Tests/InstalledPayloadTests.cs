@@ -42,6 +42,16 @@ public sealed class InstalledPayloadTests : IDisposable
     }
 
     [Fact]
+    public void UpgradeRejectsTraversalPathsInIncomingInventory()
+    {
+        WriteInventory(Executable, Assembly);
+        string incoming = Path.Combine(_work, "incoming.json");
+        WriteManifest(incoming, [Executable, Assembly, "../outside.dll"]);
+
+        Assert.Throws<IOException>(() => InstalledPayload.CheckUpgrade(Root, incoming));
+    }
+
+    [Fact]
     public void UpgradeRestoreRemovesOnlyVerifiedNewFilesAndCanBeRetried()
     {
         WriteInventory(Executable, Assembly);
@@ -154,6 +164,44 @@ public sealed class InstalledPayloadTests : IDisposable
 
         InstalledPayload.RetireUpgradeSnapshot(snapshot, Root);
         Assert.False(Directory.Exists(snapshot));
+    }
+
+    [Fact]
+    public void LegacyUpgradeSnapshotPreservesTheOldPayloadAndMutableData()
+    {
+        WriteInventory(Executable, Assembly);
+        File.Delete(Path.Combine(Root, "installer-files.json"));
+        string legacyAsset = Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "assets")).FullName, "legacy.dat");
+        File.WriteAllText(legacyAsset, "legacy application bytes");
+        string config = Path.Combine(Root, "service.config.json");
+        File.WriteAllText(config, "keep user configuration");
+        string log = Path.Combine(Root, "openstreamms-install.log");
+        File.WriteAllText(log, "keep user log");
+        string uninstaller = Path.Combine(Root, "unins000.exe");
+        File.WriteAllText(uninstaller, "existing uninstaller");
+        File.WriteAllText(Path.Combine(Root, "unins000.dat"), "existing uninstall log");
+        string incoming = Path.Combine(_work, "incoming.json");
+        WriteManifest(incoming, [Executable, Assembly, "assets/new.dll"]);
+        string snapshot = Path.Combine(_work, "snapshot");
+
+        InstalledPayload.SnapshotLegacy(Root, snapshot, incoming);
+        InstalledPayload.Verify(snapshot);
+        Assert.True(File.Exists(Path.Combine(snapshot, "assets", "legacy.dat")));
+        Assert.False(File.Exists(Path.Combine(snapshot, "service.config.json")));
+        Assert.False(File.Exists(Path.Combine(snapshot, "openstreamms-install.log")));
+        Assert.False(File.Exists(Path.Combine(snapshot, "unins000.exe")));
+
+        File.AppendAllText(Path.Combine(Root, Assembly), "new version");
+        string introduced = Path.Combine(Root, "assets", "new.dll");
+        File.WriteAllBytes(introduced, [1, 2, 3]);
+        InstalledPayload.Restore(snapshot, Root, reconcileUpgrade: true);
+
+        Assert.Equal("legacy application bytes", File.ReadAllText(legacyAsset));
+        Assert.False(File.Exists(introduced));
+        Assert.Equal("keep user configuration", File.ReadAllText(config));
+        Assert.Equal("keep user log", File.ReadAllText(log));
+        Assert.True(File.Exists(Path.Combine(Root, "installer-files.json")));
+        InstalledPayload.Verify(Root);
     }
 
     [Fact]

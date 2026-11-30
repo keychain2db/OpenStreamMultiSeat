@@ -28,7 +28,11 @@ try
         case ["save-installer-upgrade", var root, var inventory]:
             string pendingSnapshot = GetInstallerSnapshotPath();
             RecoverySecurity.RequireInstallerApplicationTree(root);
-            InstalledPayload.Snapshot(root, pendingSnapshot, inventory, ReadUninstallRegistration());
+            string uninstallRegistration = ReadUninstallRegistration();
+            if (File.Exists(Path.Combine(root, "installer-files.json")))
+                InstalledPayload.Snapshot(root, pendingSnapshot, inventory, uninstallRegistration);
+            else
+                InstalledPayload.SnapshotLegacy(root, pendingSnapshot, inventory, uninstallRegistration);
             break;
         case ["recover-installer-upgrade", var target]:
             string source = GetInstallerSnapshotPath();

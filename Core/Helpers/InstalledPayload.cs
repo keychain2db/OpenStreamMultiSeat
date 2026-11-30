@@ -10,6 +10,10 @@ internal static class InstalledPayload
     private const string UpgradeTargetName = "upgrade-target.txt";
     private const string UpgradeUninstallName = "upgrade-uninstall.txt";
     private const int MaxInventoryBytes = 1024 * 1024;
+    private const int MaxInventoryFiles = 4096;
+    private const long MaxLegacyPayloadBytes = 4L * 1024 * 1024 * 1024;
+
+    private sealed record LegacyFile(string RelativePath, string FullPath, string Sha256);
 
     internal static void Verify(string root) => ProcessInventory(root, processFile: null);
 
@@ -87,6 +91,126 @@ internal static class InstalledPayload
             if (Directory.Exists(temporary))
                 Directory.Delete(temporary, recursive: true);
         }
+    }
+
+    internal static void SnapshotLegacy(string root, string destination, string incomingInventory,
+        string? uninstallRegistration = null)
+    {
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+        string? parent = Path.GetDirectoryName(destination);
+        if (parent is null || destination.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+            destination.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Choose a snapshot destination outside the installed application.");
+        if (File.Exists(Path.Combine(root, InventoryName)))
+            throw new IOException("A legacy snapshot cannot replace an existing installer inventory.");
+
+        RequireDirectoryChain(parent);
+        RequireDirectoryChain(root);
+        if (File.Exists(destination) || Directory.Exists(destination))
+            throw new IOException("The snapshot destination already exists.");
+
+        string uninstallerState = ReadUninstallerState(root, uninstallRegistration);
+        if (uninstallRegistration is not null &&
+            (!uninstallerState.Contains(".exe ", StringComparison.Ordinal) ||
+                !uninstallerState.Contains(".dat ", StringComparison.Ordinal)))
+            throw new IOException("The existing Inno Setup uninstaller files could not be verified.");
+
+        List<LegacyFile> files = ReadLegacyFiles(root);
+        using var incomingStream = OpenFile(incomingInventory);
+        var incoming = ReadInventory(incomingStream);
+        var installed = files.ToDictionary(file => Path.Combine(file.RelativePath.Split('/')),
+            file => file.Sha256, StringComparer.OrdinalIgnoreCase);
+        CheckUpgradePaths(root, installed, incoming);
+
+        string temporary = Path.Combine(parent, ".openstreamms-snapshot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temporary);
+        try
+        {
+            foreach (LegacyFile file in files)
+            {
+                string target = Path.Combine(temporary, Path.Combine(file.RelativePath.Split('/')));
+                using var source = OpenFile(file.FullPath);
+                CopyVerifiedFile(source, target);
+            }
+
+            byte[] inventory = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 1,
+                files = files.Select(file => new { path = file.RelativePath, sha256 = file.Sha256 }),
+            });
+            using (var output = new FileStream(Path.Combine(temporary, InventoryName),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(inventory);
+                output.Flush(flushToDisk: true);
+            }
+            using (var stream = OpenFile(incomingInventory))
+                CopyVerifiedFile(stream, Path.Combine(temporary, IncomingInventoryName));
+            WriteSnapshotRecord(temporary, UpgradeTargetName, root);
+            WriteSnapshotRecord(temporary, UpgradeUninstallName, uninstallerState);
+            Verify(temporary);
+            if (uninstallRegistration is not null &&
+                !uninstallerState.Equals(ReadUninstallerState(root, uninstallRegistration), StringComparison.Ordinal))
+                throw new IOException("The existing uninstall metadata changed while saving the upgrade snapshot.");
+            Directory.Move(temporary, destination);
+        }
+        finally
+        {
+            if (Directory.Exists(temporary))
+                Directory.Delete(temporary, recursive: true);
+        }
+    }
+
+    private static List<LegacyFile> ReadLegacyFiles(string root)
+    {
+        var result = new List<LegacyFile>();
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(root));
+        long totalBytes = 0;
+        bool hasExecutable = false;
+        bool hasAssembly = false;
+        while (pending.TryPop(out DirectoryInfo? directory))
+        {
+            foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+            {
+                FileAttributes attributes = File.GetAttributes(entry.FullName);
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                    throw new IOException("Refusing an unsafe entry in the legacy application directory: " + entry.FullName);
+                if (attributes.HasFlag(FileAttributes.Directory))
+                {
+                    pending.Push(new DirectoryInfo(entry.FullName));
+                    continue;
+                }
+                if (entry is not FileInfo)
+                    throw new IOException("Refusing a non-regular legacy application entry: " + entry.FullName);
+
+                string relative = Path.GetRelativePath(root, entry.FullName).Replace(Path.DirectorySeparatorChar, '/');
+                string[] segments = ValidateInventoryPath(relative);
+                string name = segments[^1];
+                if (relative.Equals("service.config.json", StringComparison.OrdinalIgnoreCase) ||
+                    (segments.Length == 1 && name.StartsWith("openstream", StringComparison.OrdinalIgnoreCase) &&
+                        name.EndsWith(".log", StringComparison.OrdinalIgnoreCase)) ||
+                    (segments.Length == 1 && IsInnoUninstallerFile(name)))
+                    continue;
+
+                if (result.Count >= MaxInventoryFiles)
+                    throw new IOException("The legacy application contains too many files to snapshot safely.");
+                var info = new FileInfo(entry.FullName);
+                if (info.Length > MaxLegacyPayloadBytes - totalBytes)
+                    throw new IOException("The legacy application exceeds the safe rollback snapshot size limit.");
+                totalBytes += info.Length;
+                using var input = OpenFile(entry.FullName);
+                string digest = Convert.ToHexString(SHA256.HashData(input));
+                result.Add(new LegacyFile(relative, entry.FullName, digest));
+                if (relative.Equals("OpenStreamMS.exe", StringComparison.OrdinalIgnoreCase)) hasExecutable = true;
+                if (relative.Equals("OpenStreamMS.dll", StringComparison.OrdinalIgnoreCase)) hasAssembly = true;
+            }
+        }
+        if (!hasExecutable || !hasAssembly)
+            throw new IOException("The legacy application is missing OpenStreamMS.exe or OpenStreamMS.dll.");
+        result.Sort((left, right) => StringComparer.Ordinal.Compare(left.RelativePath, right.RelativePath));
+        return result;
     }
 
     internal static void Restore(string snapshot, string destination, bool reconcileUpgrade = false)
@@ -197,9 +321,7 @@ internal static class InstalledPayload
         foreach (string path in Directory.EnumerateFileSystemEntries(root, "unins*"))
         {
             string name = Path.GetFileName(path).ToLowerInvariant();
-            if (name.Length != 12 || !name.StartsWith("unins", StringComparison.Ordinal) ||
-                !char.IsAsciiDigit(name[5]) || !char.IsAsciiDigit(name[6]) || !char.IsAsciiDigit(name[7]) ||
-                name[8..] is not (".dat" or ".exe" or ".msg")) continue;
+            if (!IsInnoUninstallerFile(name)) continue;
             using var file = OpenFile(path);
             files.Add(name + " " + Convert.ToHexString(SHA256.HashData(file)));
         }
@@ -301,7 +423,7 @@ internal static class InstalledPayload
         using var document = JsonDocument.Parse(stream, new JsonDocumentOptions { MaxDepth = 8 });
         var inventory = document.RootElement;
         if (!inventory.TryGetProperty("schemaVersion", out var version) || version.GetInt32() != 1 ||
-            !inventory.TryGetProperty("files", out var files) || files.GetArrayLength() is < 2 or > 4096)
+            !inventory.TryGetProperty("files", out var files) || files.GetArrayLength() is < 2 or > MaxInventoryFiles)
             throw new IOException("Unsupported installer file inventory.");
 
         var entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -317,10 +439,7 @@ internal static class InstalledPayload
                 digest.Length != 64 || !digest.All(Uri.IsHexDigit))
                 throw new IOException("Invalid installer file inventory entry.");
 
-            string[] segments = relative.Split('/');
-            if (segments.Any(segment => segment.Length == 0 || segment.EndsWith('.') || segment.EndsWith(' ') ||
-                segment.Contains('\\') || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
-                throw new IOException("Invalid installer file path.");
+            string[] segments = ValidateInventoryPath(relative);
 
             if (!entries.TryAdd(Path.Combine(segments), digest))
                 throw new IOException("Duplicate installer file inventory entry.");
@@ -329,6 +448,21 @@ internal static class InstalledPayload
             throw new IOException("The installer file inventory omits the application.");
         return entries;
     }
+
+    private static string[] ValidateInventoryPath(string relative)
+    {
+        string[] segments = relative.Split('/');
+        if (segments.Any(segment => segment.Length == 0 || segment is "." or ".." ||
+            segment.EndsWith('.') || segment.EndsWith(' ') ||
+            segment.Contains('\\') || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+            throw new IOException("Invalid installer file path.");
+        return segments;
+    }
+
+    private static bool IsInnoUninstallerFile(string name) =>
+        name.Length == 12 && name.StartsWith("unins", StringComparison.Ordinal) &&
+        char.IsAsciiDigit(name[5]) && char.IsAsciiDigit(name[6]) && char.IsAsciiDigit(name[7]) &&
+        name[8..] is ".dat" or ".exe" or ".msg";
 
     private static void CopyVerifiedFile(FileStream source, string destination)
     {

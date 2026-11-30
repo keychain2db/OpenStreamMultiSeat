@@ -134,11 +134,23 @@ internal static class InstalledPayload
                 CopyVerifiedFile(source, target);
             }
 
-            byte[] inventory = JsonSerializer.SerializeToUtf8Bytes(new
+            using var inventoryStream = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(inventoryStream))
             {
-                schemaVersion = 1,
-                files = files.Select(file => new { path = file.RelativePath, sha256 = file.Sha256 }),
-            });
+                writer.WriteStartObject();
+                writer.WriteNumber("schemaVersion", 1);
+                writer.WriteStartArray("files");
+                foreach (LegacyFile file in files)
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("path", file.RelativePath);
+                    writer.WriteString("sha256", file.Sha256);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+            }
+            byte[] inventory = inventoryStream.ToArray();
             using (var output = new FileStream(Path.Combine(temporary, InventoryName),
                 FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {

@@ -24,7 +24,7 @@ jobs:
       - name: Build and test
         run: >-
           dotnet test tests/OpenStreamMS.Tests/OpenStreamMS.Tests.csproj
-          --configuration Release -p:RemoteIddQualification=${{ matrix.qualification }}
+          --configuration Release -p:RestoreLockedMode=true -p:RemoteIddQualification=${{ matrix.qualification }}
           --logger 'console;verbosity=normal' --logger 'trx;LogFileName=managed.trx'
           --results-directory '${{ runner.temp }}/osms-managed-results'
       - name: Retain managed test results

@@ -27,6 +27,7 @@ namespace OpenStreamMS.Core.Helpers
             if (File.Exists(path))
             {
                 var fs = new FileSecurity();
+                fs.SetOwner(system);
                 fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 fs.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
                 fs.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
@@ -36,6 +37,7 @@ namespace OpenStreamMS.Core.Helpers
             {
                 const InheritanceFlags all = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
                 var ds = new DirectorySecurity();
+                ds.SetOwner(system);
                 ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 ds.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));
                 ds.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, all, PropagationFlags.None, AccessControlType.Allow));

@@ -96,37 +96,8 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--install --silent"; \
   Check: ShouldRunOpenStreamMS; \
   StatusMsg: "{cm:StatusInstallService}"
 
-; 1b. Driver de pantalla de los puestos, obligatorio (como el de DuoStream): no es una tarea que
-;     se pueda desmarcar. Firma de prueba: mete su certificado en los de confianza y cambia la
-;     DLL de TermService (TermWrap); ver package-remoteidd.ps1. Los Hz son solo los de partida:
-;     OpenStreamMS los pone en cada conexión a los fps de la sesión.
-;     Quita la instalación anterior (si la hay) y pone la del paquete firmado. NO reinicia
-;     TermService (se quedaba colgado al pararse y dejaba el sistema a medias): todo entra al reiniciar el equipo, que el instalador pide al final
-;     (NeedRestart). Log en %ProgramData%\OpenStreamMS\remoteidd-setup.log.
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\remoteidd-pkg\uninstall.ps1"""; \
-  Flags: runhidden waituntilterminated; \
-  Check: ShouldRunOpenStreamMS; \
-  MinVersion: 10.0.18362; \
-  StatusMsg: "{cm:StatusRemoveRemoteIdd}"
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\remoteidd-pkg\install.ps1"" -Package ""{app}\remoteidd-pkg"" -RefreshHz 60 -SkipTestSigningCheck"; \
-  Flags: runhidden waituntilterminated; \
-  Check: ShouldRunOpenStreamMS; \
-  MinVersion: 10.0.18362; \
-  StatusMsg: "{cm:StatusInstallRemoteIdd}"
-
-; 1c. Driver de mandos propio (OsmsPad, ver Native\OsmsPad): Sunshine lo usa en lugar de
-;     ViGEmBus (gamepad_driver = osmspad). Firma de prueba como RemoteIdd; install.ps1 quita
-;     antes la instalación anterior. Necesita Windows 10 2004: en uno anterior se sigue con
-;     ViGEmBus. Log en %ProgramData%\OpenStreamMS\osmspad-setup.log.
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\osmspad-pkg\install.ps1"""; \
-  Flags: runhidden waituntilterminated; \
-  Check: ShouldRunOpenStreamMS; \
-  MinVersion: 10.0.19041; \
-  StatusMsg: "{cm:StatusInstallOsmsPad}"
-
+; Los paquetes RemoteIdd y OsmsPad son compilaciones de calificación independientes.
+; No se importan certificados de prueba ni se cambia RDP-Tcp durante la instalación normal.
 ; 2. Iniciar el servicio (solo si el usuario marcó la tarea)
 Filename: "net.exe"; Parameters: "start ""{#AppService}"""; \
   Flags: runhidden waituntilterminated; \
@@ -141,19 +112,8 @@ Filename: "{app}\{#AppExeName}"; Parameters: "--open"; \
   Description: "{cm:LaunchProgram,{#AppName}}"
 
 [UninstallRun]
-; Driver de pantalla de los puestos: RDP-Tcp vuelve a su protocolo y TermService a su DLL
-; anterior; entra en vigor al reiniciar (UninstallNeedRestart). Sin RemoteIdd no hace nada.
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\remoteidd-pkg\uninstall.ps1"""; \
-  Flags: runhidden waituntilterminated; \
-  RunOnceId: "UninstallRemoteIdd"
-
-; Driver de mandos: dispositivo ROOT\OSMSPAD, su paquete y su certificado de prueba.
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\osmspad-pkg\uninstall.ps1"""; \
-  Flags: runhidden waituntilterminated; \
-  RunOnceId: "UninstallOsmsPad"
-
+; Los drivers experimentales requieren retirada manual verificada; nunca ejecutar sus
+; scripts de rollback desde la desinstalación normal.
 ; Detener y eliminar el servicio antes de borrar archivos
 Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall --silent"; \
   Flags: runhidden waituntilterminated; \
@@ -313,8 +273,48 @@ begin
   end;
 end;
 
+function HasRemoteIddInstallation(): Boolean;
+var
+  Stations: TArrayOfString;
+  I: Integer;
+  Protocol: String;
+  StationRoot, Station: String;
+begin
+  // Fail closed if the provider install record or registry state cannot be verified.
+  Result := True;
+  if FileExists(ExpandConstant('{commonappdata}\OpenStreamMS\remoteidd-install.json')) or
+     DirExists(ExpandConstant('{commonappdata}\OpenStreamMS\remoteidd-install.json')) or
+     DirExists(ExpandConstant('{autopf}\OpenStreamMS\RemoteIdd')) or
+     RegKeyExists(HKLM64, 'SOFTWARE\Classes\CLSID\{8B0F3C51-2D7A-4F6E-A1C9-5E4D2B7F0A36}') then Exit;
+  StationRoot := 'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations';
+  if not RegGetSubkeyNames(HKLM64, StationRoot, Stations) then Exit;
+  for I := 0 to GetArrayLength(Stations) - 1 do
+  begin
+    Station := StationRoot + '\' + Stations[I];
+    if RegValueExists(HKLM64, Station, 'LoadableProtocol_Object') then
+    begin
+      if not RegQueryStringValue(HKLM64, Station, 'LoadableProtocol_Object', Protocol) then Exit;
+      if (CompareText(Protocol, '{8B0F3C51-2D7A-4F6E-A1C9-5E4D2B7F0A36}') = 0) or
+         (CompareText(Protocol, '8B0F3C51-2D7A-4F6E-A1C9-5E4D2B7F0A36') = 0) then Exit;
+    end;
+  end;
+  Result := False;
+end;
+
+function RemoteIddRemovalNotice(): String;
+begin
+  Result := 'Experimental RemoteIdd installation detected, or its absence could not be verified. ' +
+    'Complete reviewed manual provider/driver removal and restart Windows before proceeding. ' +
+    'The installer will not execute legacy rollback scripts.';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  if HasRemoteIddInstallation() then
+  begin
+    Result := RemoteIddRemovalNotice();
+    Exit;
+  end;
   StopAppProcesses(ExpandConstant('{app}'), True);
   if FileExists(ExpandConstant('{app}\OpenStreamMS.exe')) then
   begin
@@ -396,21 +396,6 @@ begin
   end;
 end;
 
-// El driver de pantalla (RemoteIdd), que se instala siempre, cambia TermService: entra en
-// vigor al reiniciar el equipo.
-function NeedRestart(): Boolean;
-begin
-  Result := True;
-end;
-
-var
-  RemoteIddWasInstalled: Boolean;
-
-function UninstallNeedRestart(): Boolean;
-begin
-  Result := RemoteIddWasInstalled;
-end;
-
 var
   PurgeData:  Boolean;
   RemoveDeps: Boolean;
@@ -450,7 +435,12 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
-  RemoteIddWasInstalled := FileExists(ExpandConstant('{commonappdata}\OpenStreamMS\remoteidd-install.json'));
+  Result := False;
+  if HasRemoteIddInstallation() then
+  begin
+    SuppressibleMsgBox(RemoteIddRemovalNotice(), mbCriticalError, MB_OK, IDOK);
+    Exit;
+  end;
   if UninstallSilent then
   begin
     PurgeData  := Pos('/PURGEDATA',  Uppercase(GetCmdTail)) > 0;

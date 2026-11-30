@@ -120,11 +120,12 @@ switch (command)
 
 static async Task RunService(string[] args)
 {
+    // Protect the existing configuration before reading it as SYSTEM.
+    SecureFile.RestrictToAdmins(ServiceConfig.FilePath);
     var config = ServiceConfig.Load();
     Logger.SetThreshold(config.LogThreshold);
 
     // Secretos fuera del alcance de los demás usuarios del equipo (puestos, sesiones de streaming).
-    SecureFile.RestrictToAdmins(ServiceConfig.FilePath);
     SecureFile.RestrictToAdmins(StreamSessionService.SessionsFilePath);
     var programData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "OpenStreamMS");
     SecureFile.RestrictToAdmins(Path.Combine(programData, "state"));
@@ -548,7 +549,7 @@ static void Install(bool silent = false)
     RunSc($"create \"{ServiceName}\" binPath= \"{exePath} --run\" start= auto DisplayName= \"{ServiceDisplay}\"");
     RunSc($"description \"{ServiceName}\" \"{ServiceDesc}\"");
 
-    var apiPort = ServiceConfig.Load().ApiPort;
+    var apiPort = ServiceConfig.ReadApiPort();
     AddApiFirewallRule(apiPort);
     if (!silent) Console.WriteLine($"[Install] Firewall rule added for port {apiPort} (TCP).");
 

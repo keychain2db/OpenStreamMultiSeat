@@ -140,7 +140,7 @@ jobs:
             -DNPM_OFFLINE=OFF \
             -DCMAKE_BUILD_TYPE=Debug
           cmake --build apollo-build --parallel 4
-          ./apollo-build/tests/test_sunshine.exe
+          (cd apollo-build/tests && ./test_sunshine.exe)
           ctest --test-dir apollo-build/tests/remoteidd --output-on-failure --no-tests=error
   portable:
     name: Portable source tests

@@ -39,10 +39,10 @@ test('Windows installer CI stages and packages only the verified Apollo artifact
   assert.match(companion, /id: msys2[\s\S]*?msys2-location/);
   assert.match(companion, /-RuntimePrefix \"\$env:MSYS2_LOCATION\\ucrt64\"/);
   assert.doesNotMatch(companion, /-RuntimePrefix C:\\\\msys64\\\\ucrt64/);
-  assert.ok([...companion.matchAll(/- uses: actions\/checkout@v4/g)].length >= 2,
+  assert.ok([...companion.matchAll(/- uses: actions\/checkout@[0-9a-f]{40}(?=\s|$)/g)].length >= 2,
     'Apollo packaging needs separate checkouts for OpenStreamMS scripts and pinned Apollo source');
   assert.match(installer, /needs: apollo-companion/);
-  assert.match(installer, /actions\/download-artifact@v4/);
+  assert.match(installer, /actions\/download-artifact@[0-9a-f]{40}(?=\s|$)/);
   assert.match(installer, /Stage-Apollo\.ps1/);
   assert.match(installer, /ExpectedManifestSha256/);
   assert.match(installer, /build-installer\.bat/);

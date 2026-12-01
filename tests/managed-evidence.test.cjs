@@ -19,7 +19,7 @@ test('Windows managed tests retain independent TRX evidence for both configurati
 
 test('managed evidence retention does not suppress test failure or imply a missing result exists', () => {
   assert.match(managed, /fail-fast: false/);
-  assert.match(managed, /- name: Retain managed test results\s+if: \$\{\{ !cancelled\(\) \}\}\s+uses: actions\/upload-artifact@v4/);
+  assert.match(managed, /- name: Retain managed test results\s+if: \$\{\{ !cancelled\(\) \}\}\s+uses: actions\/upload-artifact@[0-9a-f]{40}(?=\s|$)/);
   assert.match(managed, /if-no-files-found: error/);
   assert.match(managed, /retention-days: 14/);
   assert.doesNotMatch(managed, /continue-on-error:/);

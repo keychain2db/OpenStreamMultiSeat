@@ -32,6 +32,7 @@ if exist "%DIST_DIR%"    mkdir "%DIST_DIR%" 2>nul
 echo [2/3] Publicando con dotnet...
 dotnet publish "%PROJECT%" ^
   --configuration Release ^
+  -p:RestoreLockedMode=true ^
   --runtime win-x64 ^
   --self-contained true ^
   -p:PublishSingleFile=false ^
@@ -99,7 +100,7 @@ if errorlevel 1 (
 )
 
 echo [2d/3] Building the self-contained installer recovery helper...
-dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release --output "%~dp0Recovery\bin\installer"
+dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release -p:RestoreLockedMode=true --output "%~dp0Recovery\bin\installer"
 if errorlevel 1 (
     echo ERROR: Installer recovery helper build failed.
     exit /b 1

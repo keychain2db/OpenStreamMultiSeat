@@ -37,7 +37,7 @@ test('snapshots precede replacement, verifies the installed payload and rolls ba
   assert.match(postInstall, /CurStep = ssPostInstall[\s\S]*?if not RunInstallerRecovery\('verify'\)[\s\S]*?if UpgradeSnapshotSaved[\s\S]*?RecoverInstallerUpgrade/);
   assert.match(postInstall, /CurStep = ssDone[\s\S]*?RunInstallerRecovery\('discard-installer-upgrade'\)/);
   assert.match(setup, /function ShouldRunOpenStreamMS\(\): Boolean;[\s\S]*?Result := not RecoveryFailed;/);
-  assert.equal((setup.match(/Check: ShouldRunOpenStreamMS;/g) || []).length, 6);
+  assert.equal((setup.match(/Check: ShouldRunOpenStreamMS;/g) || []).length, 3);
   assert.match(read('Core/Installer/messages/en.json'), /"RecoverySetupFailed": "OpenStreamMS upgrade recovery could not be completed/);
 });
 

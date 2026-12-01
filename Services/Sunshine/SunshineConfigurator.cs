@@ -295,7 +295,7 @@ namespace OpenStreamMS.Services.Sunshine
         {
             string appsFile = Path.Combine(Path.GetDirectoryName(sunshineExePath)!, "config", "apps.json");
             string script   = Path.Combine(AppContext.BaseDirectory, "Scripts", "osms-power.ps1");
-            string assets   = Path.Combine(AppContext.BaseDirectory, "Sunshine", "assets");
+            string assets   = Path.Combine(AppContext.BaseDirectory, "Apollo", "assets");
             if (!File.Exists(appsFile) || !File.Exists(script))
                 return;
 
@@ -441,23 +441,15 @@ namespace OpenStreamMS.Services.Sunshine
             /// ambiguedades con dispositivos que comparten nombre.
             /// </summary>
             string? AudioSink          = null,
-            /// <summary>
-            /// <c>stream_protocol</c>: <c>moonlight</c>, <c>webrtc</c> o <c>both</c>. Solo lo entiende
-            /// Sunshine con WebRTC; un Sunshine sin el parche lo ignora con un aviso en su log.
-            /// </summary>
-            string? StreamProtocol     = null,
-            /// <summary>Puerto TCP de señalización WebRTC (<c>webrtc_port</c>). 0 = no tocar.</summary>
-            int     WebRtcPort         = 0,
-            /// <summary>Rango UDP de media WebRTC (<c>webrtc_media_port_min/max</c>). 0 = no tocar.</summary>
-            int     WebRtcMediaPortMin = 0,
-            int     WebRtcMediaPortMax = 0,
+            bool ExternalDisplay = false,
             /// <summary>
             /// <c>min_log_level</c> de Sunshine (2 info, 3 warning, 4 error, 6 none). Null = no tocar.
             /// Lo fija el nivel de log global de OpenStreamMS.
             /// </summary>
             int?    MinLogLevel        = null,
             /// <summary>Mando que emula Sunshine (<c>gamepad</c>): auto, x360 o ds4. Null = no tocar.</summary>
-            string? Gamepad            = null);
+            string? Gamepad            = null,
+            string? AdapterName        = null);
 
         /// <summary>
         /// <c>min_log_level</c> de Sunshine para un nivel global de OpenStreamMS. Nunca pasa de info (2):
@@ -474,8 +466,6 @@ namespace OpenStreamMS.Services.Sunshine
         /// <summary>Clave de <c>sunshine.conf</c> con el mando que emula Sunshine.</summary>
         public const string GamepadKey = "gamepad";
 
-        /// <summary>Clave de <c>sunshine.conf</c> con los protocolos que sirve Sunshine.</summary>
-        public const string StreamProtocolKey = "stream_protocol";
 
         /// <summary>
         /// Escribe/actualiza claves en <c>sunshine.conf</c>.
@@ -505,6 +495,8 @@ namespace OpenStreamMS.Services.Sunshine
             {
                 ["port"]             = cfg.StreamPort.ToString(),
                 ["upnp"]             = "disabled",
+                ["origin_web_ui_allowed"] = "pc",
+                ["external_display"] = cfg.ExternalDisplay ? "enabled" : "disabled",
                 ["file_state"]       = AbsFor(configDir, "sunshine_state.json"),
                 ["file_apps"]        = AbsFor(configDir, "apps.json"),
                 // Importante: credentials_file en archivo distinto a file_state. En
@@ -525,10 +517,9 @@ namespace OpenStreamMS.Services.Sunshine
                 ["sunshine_name"]         = cfg.Name,
                 ["capture"]               = cfg.Capture,
                 ["encoder"]               = cfg.Encoder,
-                ["output_name"]           = cfg.OutputName,
-                ["origin_web_ui_allowed"] = cfg.OriginWebUiAllowed,
+                ["output_name"]           = string.Equals(cfg.Capture, "remoteidd", StringComparison.OrdinalIgnoreCase) ? null : cfg.OutputName,
+                ["adapter_name"]          = cfg.AdapterName,
                 ["audio_sink"]            = cfg.AudioSink,
-                [StreamProtocolKey]       = cfg.StreamProtocol,
                 [GamepadKey]              = cfg.Gamepad,
             };
 
@@ -542,35 +533,17 @@ namespace OpenStreamMS.Services.Sunshine
             // lo que el usuario cambie desde el panel de Sunshine se respeta.
             var defaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                // Sunshine 2026.9+ prioriza Virtual HID Driver (de pago, requiere licencia)
-                // y deja ViGEmBus como fallback con avisos. OpenStreamMS instala ViGEmBus.
-                ["gamepad_driver"] = "vigembus",
-                // "gamepad" no se fija: Sunshine elige por el mando del cliente (auto: X360, o DS4
-                // si el cliente usa uno de PlayStation). Muchos juegos no reconocen un DS4.
                 // AMF: preset "speed" reduce la latencia de encode por frame. A 4K60 el
                 // bloque VCN se comparte con el H.264 del transporte RDP y con "balanced"
                 // el encode se acerca al presupuesto de 16.6 ms. Ignorado por otros encoders.
                 ["amd_quality"] = "speed",
             };
 
-            // La 2.0.0 forzaba gamepad_driver = osmspad. OsmsPad crea mandos Xbox Series, que
-            // Windows sirve con xinputhid, y xinputhid deja de dar XInput dentro de una sesión
-            // que no es la consola (issue #69). Las instancias que se quedaron con "osmspad"
-            // vuelven a ViGEmBus una sola vez; si luego alguien lo elige a mano, se respeta.
             string markerFile = Path.Combine(configDir, "osms_defaults_applied.txt");
             var alreadyApplied = new HashSet<string>(
                 File.Exists(markerFile) ? File.ReadAllLines(markerFile) : [],
                 StringComparer.OrdinalIgnoreCase);
             var newlyApplied = new List<string>();
-            if (!alreadyApplied.Contains(OsmsPadRevertedMarker))
-            {
-                if (string.Equals(ReadConfValue(confFile, "gamepad_driver"), "osmspad", StringComparison.OrdinalIgnoreCase))
-                {
-                    overrides["gamepad_driver"] = "vigembus";
-                    Logger.Log("[SunshineCfg] gamepad_driver vuelve de osmspad a vigembus: los mandos Xbox Series de OsmsPad pierden XInput en las sesiones de stream.");
-                }
-                newlyApplied.Add(OsmsPadRevertedMarker);
-            }
 
             // "capture = remoteidd" solo lo pone OpenStreamMS, cuando RemoteIdd está en RDP-Tcp. Si
             // ya no lo está (pendiente de reiniciar, o el arranque lo quitó de RDP-Tcp), Capture
@@ -583,14 +556,6 @@ namespace OpenStreamMS.Services.Sunshine
             if (dropStaleRemoteIdd)
                 Logger.Log("[SunshineCfg] Se quita capture = remoteidd: RemoteIdd no está activo en RDP-Tcp, Sunshine usa la captura por defecto.");
 
-            // Puertos WebRTC: los gestiona OpenStreamMS (firewall y choques entre sesiones).
-            if (cfg.WebRtcPort > 0)
-                overrides["webrtc_port"] = cfg.WebRtcPort.ToString();
-            if (cfg.WebRtcMediaPortMin > 0 && cfg.WebRtcMediaPortMax >= cfg.WebRtcMediaPortMin)
-            {
-                overrides["webrtc_media_port_min"] = cfg.WebRtcMediaPortMin.ToString();
-                overrides["webrtc_media_port_max"] = cfg.WebRtcMediaPortMax.ToString();
-            }
             if (cfg.MinLogLevel is { } logLevel)
                 overrides["min_log_level"] = logLevel.ToString();
 
@@ -607,6 +572,13 @@ namespace OpenStreamMS.Services.Sunshine
                     if (eqIdx > 0 && !trimmed.StartsWith('#'))
                     {
                         var key = trimmed[..eqIdx].TrimEnd();
+                        if (key.Equals("gamepad_driver", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("stream_protocol", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("remoteidd_channel", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("remoteidd_display_binding", StringComparison.OrdinalIgnoreCase) ||
+                            (string.Equals(cfg.Capture, "remoteidd", StringComparison.OrdinalIgnoreCase) &&
+                             key.Equals("output_name", StringComparison.OrdinalIgnoreCase)) ||
+                            key.StartsWith("webrtc_", StringComparison.OrdinalIgnoreCase)) continue;
                         if (dropStaleRemoteIdd && string.Equals(key, "capture", StringComparison.OrdinalIgnoreCase))
                             continue;
                         present.Add(key);
@@ -708,7 +680,6 @@ namespace OpenStreamMS.Services.Sunshine
             ReadConfValue(Path.Combine(Path.GetDirectoryName(sunshineExePath)!, "config", "sunshine.conf"), key);
 
         /// <summary>Marca en osms_defaults_applied.txt: el "osmspad" que forzaba la 2.0.0 ya se revisó.</summary>
-        private const string OsmsPadRevertedMarker = "#osmspad-reverted";
 
         /// <summary>Valor de <c>capture</c> con el que Sunshine lee los frames de RemoteIdd.</summary>
         private const string RemoteIddCapture = "remoteidd";
@@ -756,104 +727,64 @@ namespace OpenStreamMS.Services.Sunshine
         }
 
         /// <summary>
-        /// Escribe/actualiza las credenciales del panel en <c>sunshine_state.json</c> para
-        /// que Sunshine arranque ya autenticado.
-        /// Formato de hash compatible con Sunshine (<c>confighttp.cpp</c>):
-        /// <c>util::hex(sha256(password + salt))</c> — OJO al orden: contraseña PRIMERO, salt DESPUÉS.
-        /// <para>
-        /// Las credenciales viven en el nivel RAÍZ del JSON (<c>username</c>/<c>salt</c>/<c>password</c>).
-        /// El sub-objeto <c>root</c> contiene los dispositivos emparejados (<c>named_devices</c>) y NO
-        /// se toca: tocarlo perdería los pareos hechos por el usuario.
-        /// </para>
+        /// Provisions the separate credentials_file configured by WriteConfig. Pairing state
+        /// (sunshine_state.json) is deliberately untouched. Call as the session user.
         /// </summary>
         public static void WriteCredentials(string sunshineExePath, SunshineCredentials creds)
         {
-            string configDir = Path.Combine(Path.GetDirectoryName(sunshineExePath)!, "config");
-            string stateFile = Path.Combine(configDir, "sunshine_state.json");
+            string directory = Path.Combine(Path.GetDirectoryName(sunshineExePath)!, "config", "credentials");
+            string file = Path.Combine(directory, "sunshine_creds.json");
+            Directory.CreateDirectory(directory);
 
-            Directory.CreateDirectory(configDir);
-
-            JsonObject state;
-            if (File.Exists(stateFile))
-            {
-                try { state = JsonNode.Parse(File.ReadAllText(stateFile))?.AsObject() ?? new JsonObject(); }
-                catch { state = new JsonObject(); }
-            }
-            else
-            {
-                state = new JsonObject();
-            }
-
-            if (CredentialsMatch(state, creds))
-            {
-                if (!RemoveLegacyRootCredentials(state))
-                {
-                    Logger.Log($"[SunshineCfg] sunshine_state.json: credenciales ya actualizadas (user={creds.Username})");
-                    return;
-                }
-
-                File.WriteAllText(stateFile, state.ToJsonString(_writeOpts));
-                Logger.Log($"[SunshineCfg] sunshine_state.json: credenciales ya actualizadas; root limpiado (user={creds.Username})");
+            // Keep unrelated fields; malformed files must not be silently overwritten.
+            var state = File.Exists(file)
+                ? JsonNode.Parse(File.ReadAllText(file))?.AsObject()
+                    ?? throw new InvalidDataException("Invalid Sunshine credentials file.")
+                : new JsonObject();
+            if (state["username"]?.GetValue<string>() == creds.Username &&
+                state["salt"]?.GetValue<string>() is { Length: > 0 } existingSalt &&
+                state["password"]?.GetValue<string>() == CredentialHash(creds.PlainPassword, existingSalt))
                 return;
-            }
 
-            var rng      = RandomNumberGenerator.Create();
-            var saltRaw  = new byte[16];
-            rng.GetBytes(saltRaw);
-            var saltHex  = Convert.ToHexString(saltRaw).ToLowerInvariant();
-
-            // Sunshine hace: hash = hex(sha256(password + salt_as_stored_string))
-            var hashInput = creds.PlainPassword + saltHex;
-            var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(hashInput));
-            var hashHex   = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
+            string salt = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             state["username"] = creds.Username;
-            state["salt"]     = saltHex;
-            state["password"] = hashHex;
+            state["salt"] = salt;
+            state["password"] = CredentialHash(creds.PlainPassword, salt);
 
-            // Limpiar credenciales escritas por error dentro de root por versiones previas
-            // (bug que tiraba named_devices al sobrescribir todo el sub-objeto root).
-            RemoveLegacyRootCredentials(state);
-
-            File.WriteAllText(stateFile, state.ToJsonString(_writeOpts));
-            Logger.Log($"[SunshineCfg] sunshine_state.json: credenciales establecidas (user={creds.Username})");
+            // The directory is writable by the session user. Use their identity, not SYSTEM,
+            // and replace atomically so a failed write cannot destroy a working credential.
+            string temporary = Path.Combine(directory, $".osms-{Guid.NewGuid():N}.tmp");
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
+                    writer.Write(state.ToJsonString(_writeOpts));
+                    writer.Flush();
+                    stream.Flush(flushToDisk: true);
+                }
+                File.Move(temporary, file, overwrite: true);
+                created = false;
+            }
+            finally
+            {
+                if (created) File.Delete(temporary);
+            }
         }
 
-        private static bool CredentialsMatch(JsonObject state, SunshineCredentials creds)
+        // Sunshine-Web-RTC's util::hex defaults to reverse byte order and uppercase.
+        internal static string CredentialHash(string password, string salt)
         {
-            if (!TryGetString(state, "username", out var username) ||
-                !TryGetString(state, "salt", out var salt) ||
-                !TryGetString(state, "password", out var storedHash))
-                return false;
-
-            var hashInput = creds.PlainPassword + salt;
-            var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(hashInput));
-            var hashHex   = Convert.ToHexString(hashBytes).ToLowerInvariant();
-
-            return string.Equals(username, creds.Username, StringComparison.Ordinal) &&
-                   string.Equals(storedHash, hashHex, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool RemoveLegacyRootCredentials(JsonObject state)
-        {
-            if (state["root"] is not JsonObject rootObj)
-                return false;
-
-            return rootObj.Remove("username") |
-                   rootObj.Remove("salt") |
-                   rootObj.Remove("password");
-        }
-
-        private static bool TryGetString(JsonObject obj, string key, out string value)
-        {
-            value = "";
-            if (obj[key] is not JsonValue jsonValue ||
-                !jsonValue.TryGetValue<string>(out var text) ||
-                string.IsNullOrEmpty(text))
-                return false;
-
-            value = text;
-            return true;
+            byte[] bytes = Encoding.UTF8.GetBytes(password + salt);
+            try
+            {
+                byte[] hash = SHA256.HashData(bytes);
+                Array.Reverse(hash);
+                return Convert.ToHexString(hash);
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
         }
     }
 }

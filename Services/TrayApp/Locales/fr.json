@@ -19,9 +19,6 @@
   "state.Error": "Erreur",
   "pair.title": "Demande d'appairage",
   "pair.body": "{0} veut s'appairer avec « {1} ». Cliquez pour saisir le PIN.",
-  "pair.tvNamed": "La TV {0}",
-  "pair.tvAt": "Une TV en {0}",
   "pair.deviceAt": "Un appareil en {0}",
-  "pair.tv": "Une TV avec Moonlight WebRTC",
   "pair.device": "Un appareil Moonlight"
 }

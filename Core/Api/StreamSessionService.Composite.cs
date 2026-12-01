@@ -21,7 +21,7 @@ namespace OpenStreamMS.Core.Api;
 public sealed record CompositeDefinition(
     string Name, IReadOnlyList<CompositeSlot> Slots, Guid? Input,
     int Width, int Height, int FrameRate, bool Enabled,
-    int StreamPort = 0, StreamProtocol Protocol = StreamProtocol.Both,
+    int StreamPort = 0, StreamProtocol Protocol = StreamProtocol.Moonlight,
     string? GamepadType = null);
 
 /// <summary>
@@ -56,7 +56,6 @@ public partial class StreamSessionService
     public StreamSession CreateComposite(CompositeDefinition def)
     {
         var (slots, input) = ValidateComposite(null, def);
-        var suggested = SunshinePorts.Suggest(_sessions.Values.ToList());
         var session = new StreamSession
         {
             Name               = def.Name.Trim(),
@@ -70,10 +69,7 @@ public partial class StreamSessionService
             GamepadType        = StreamSession.NormalizeGamepadType(def.GamepadType) ?? StreamSession.DefaultGamepadType,
             Capture            = "remoteidd",
             StreamProtocol     = def.Protocol,
-            SunshineStreamPort = def.StreamPort > 0 ? def.StreamPort : suggested.SunshineStreamPort,
-            WebRtcPort         = suggested.WebRtcPort,
-            WebRtcMediaPortMin = suggested.WebRtcMediaPortMin,
-            WebRtcMediaPortMax = suggested.WebRtcMediaPortMax,
+            SunshineStreamPort = def.StreamPort == 0 ? SunshinePorts.Suggest(_sessions.Values.ToList()).SunshineStreamPort : def.StreamPort,
         };
         EnsurePortsAvailable(session, _sessions.Values);
         _sessions[session.Id] = session;
@@ -87,30 +83,44 @@ public partial class StreamSessionService
     public StreamSession UpdateComposite(Guid id, CompositeDefinition def)
     {
         var session = RequireSession(id);
-        if (!session.IsComposite) throw new KeyNotFoundException();
-        if (session.State is SessionState.Starting or SessionState.Running or SessionState.Stopping)
-            throw new InvalidOperationException(RequestCulture.T("error.stopSession"));
-
-        var (slots, input) = ValidateComposite(id, def);
-        session.Name           = def.Name.Trim();
-        session.Composite      = slots;
-        session.CompositeInput = input;
-        session.RdpWidth       = def.Width  > 0 ? def.Width  : session.RdpWidth;
-        session.RdpHeight      = def.Height > 0 ? def.Height : session.RdpHeight;
-        session.RdpFrameRate   = NormalizeRdpFrameRate(def.FrameRate);
-        session.Enabled        = def.Enabled;
-        if (StreamSession.NormalizeGamepadType(def.GamepadType) is { } gp && gp != session.GamepadType)
+        lock (session.LifecycleLock)
         {
-            session.GamepadType = gp;
-            WriteGamepadType(session);
+            if (!session.IsComposite) throw new KeyNotFoundException();
+            if (session.State is SessionState.Starting or SessionState.Running or SessionState.Stopping)
+                throw new InvalidOperationException(RequestCulture.T("error.stopSession"));
+            if (_sunshine.ContainsKey(id) || session.CaptureAdmission is not null ||
+                session.RdpSessionId != 0 || session.FreeRdpPid != 0)
+                throw new InvalidOperationException("An earlier session requires cleanup before editing.");
+
+            var (slots, input) = ValidateComposite(id, def);
+            var candidate = new StreamSession
+            {
+                Id = id,
+                Name = def.Name.Trim(),
+                StreamProtocol = def.Protocol,
+                SunshineStreamPort = def.StreamPort == 0 ? session.SunshineStreamPort : def.StreamPort,
+            };
+            EnsurePortsAvailable(candidate, _sessions.Values);
+            if (PortSignature(session) != PortSignature(candidate)) RemoveFirewallRule(id);
+
+            session.Name           = candidate.Name;
+            session.Composite      = slots;
+            session.CompositeInput = input;
+            session.RdpWidth       = def.Width  > 0 ? def.Width  : session.RdpWidth;
+            session.RdpHeight      = def.Height > 0 ? def.Height : session.RdpHeight;
+            session.RdpFrameRate   = NormalizeRdpFrameRate(def.FrameRate);
+            session.Enabled        = def.Enabled;
+            if (StreamSession.NormalizeGamepadType(def.GamepadType) is { } gp && gp != session.GamepadType)
+            {
+                session.GamepadType = gp;
+                WriteGamepadType(session);
+            }
+            session.StreamProtocol = candidate.StreamProtocol;
+            session.SunshineStreamPort = candidate.SunshineStreamPort;
+            Logger.Log($"[{session.Name}] Sesión compuesta modificada.", id);
+            SaveSessions();
+            return session;
         }
-        session.StreamProtocol = def.Protocol;
-        if (def.StreamPort > 0) session.SunshineStreamPort = def.StreamPort;
-        EnsurePortsAvailable(session, _sessions.Values);
-        _sunshine.TryRemove(id, out _);   // el siguiente arranque escribe la configuración nueva
-        Logger.Log($"[{session.Name}] Sesión compuesta modificada.", id);
-        SaveSessions();
-        return session;
     }
 
     private (List<CompositeSlot> Slots, Guid Input) ValidateComposite(Guid? selfId, CompositeDefinition def)
@@ -157,7 +167,7 @@ public partial class StreamSessionService
                 throw new InvalidOperationException(RequestCulture.T("error.compositeBusy", m.Name, o.Name));
             if (IsSunshinePaused(m.Id) && m.CompositeOf != c.Id)
                 throw new InvalidOperationException(RequestCulture.T("error.compositeSeat", m.Name));
-            if (m.ClientsMoonlight + m.ClientsWebRtc is > 0)
+            if (m.ClientsMoonlight is > 0)
                 throw new InvalidOperationException(RequestCulture.T("error.compositeStreaming", m.Name));
         }
 

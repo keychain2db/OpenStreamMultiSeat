@@ -250,6 +250,7 @@ public sealed partial class GamepadSessionIsolation : BackgroundService
     /// por este servicio (ver <see cref="SyncSideInputs"/>).
     /// </summary>
     private readonly HashSet<string> _sideInputs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Guid _sideInputOwner = Guid.NewGuid();
 
     /// <summary>
     /// Nodos de mandos físicos vistos alguna vez → su puerto USB, guardado en disco. Un mando
@@ -928,7 +929,7 @@ public sealed partial class GamepadSessionIsolation : BackgroundService
             // Desenchufado: sigue apuntada; al volver se decide con el mando ya presente.
             if (!Cm.Exists(node)) continue;
             _sideInputs.Remove(node);
-            if (Seats.UsbCapture.Release(node))
+            if (Seats.UsbCapture.Release(node, _sideInputOwner))
                 Logger.Log($"[Gamepad] {node} (teclado o ratón del mando) vuelve a su driver: el mando está en la consola.");
         }
 
@@ -936,7 +937,7 @@ public sealed partial class GamepadSessionIsolation : BackgroundService
         {
             // Ya en WinUSB: nuestra, o de un puesto que la tiene como teclado o ratón propio.
             if (Seats.UsbCapture.IsCaptured(node)) continue;
-            if (Seats.UsbCapture.Capture(node))
+            if (Seats.UsbCapture.Capture(node, _sideInputOwner))
             {
                 _sideInputs.Add(node);
                 Logger.Log($"[Gamepad] {node} (teclado o ratón del mando) apartado mientras el mando está en otra sesión: " +
@@ -948,7 +949,7 @@ public sealed partial class GamepadSessionIsolation : BackgroundService
     private void ReleaseSideInputs()
     {
         foreach (var node in _sideInputs)
-            if (Cm.Exists(node)) Seats.UsbCapture.Release(node);
+            Seats.UsbCapture.Release(node, _sideInputOwner);
         _sideInputs.Clear();
         Seats.GuideButtonGuard.Release(_guideSids.ToList());
         _guideSids.Clear();
@@ -1045,7 +1046,9 @@ public sealed partial class GamepadSessionIsolation : BackgroundService
             _absent.Remove(node);
             bool moved = _physical.TryGetValue(node, out var previous);
             _physical[node] = target;
-            Logger.Log(target == _console
+            Logger.Log(target == NoSession
+                ? $"[Gamepad] Physical device {node} reserved during seat transition; no session assigned."
+                : target == _console
                 ? $"[Gamepad] Mando físico {node} visible solo en la sesión de consola ({target})."
                 : $"[Gamepad] Mando físico {node} asignado a un puesto o sesión de stream: visible solo en la sesión {target}.");
             if (target != _console && SteamXboxFilter.InStack(node))

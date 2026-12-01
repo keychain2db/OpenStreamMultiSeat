@@ -2,26 +2,38 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const { verifyWebAssets, verifyWebEntrypoints } = require('./verify-web-assets.cjs');
+const { verifyApolloPackage } = require('./verify-apollo-package.cjs');
 const root = path.resolve(__dirname, '..');
 const source = path.join(root, 'Core/wwwroot');
 const publish = path.resolve(process.argv[2] || path.join(root,'Core/Installer/publish'));
-const build = path.join(root,'bin/Release/net10.0-windows/wwwroot');
+const buildCandidates = [
+  path.join(root,'bin/Release/net10.0-windows/win-x64/wwwroot'),
+  path.join(root,'bin/Release/net10.0-windows/wwwroot'),
+];
+const build = buildCandidates.find(candidate => fs.existsSync(candidate));
+assert.ok(build, 'Could not find the Release web assets in either runtime-specific or framework-only output');
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const result = { dictionaries: [], installer: {}, package: [] };
 assert.equal(hash(path.join(root,'THIRD_PARTY_NOTICES.md')),hash(path.join(publish,'THIRD_PARTY_NOTICES.md')));
 assert.equal(hash(path.join(root,'Core/Installer/Languages/InnoSetup-LICENSE.txt')),hash(path.join(publish,'licenses/InnoSetup-LICENSE.txt')));
 const languages=JSON.parse(fs.readFileSync(path.join(root,'Core/Localization/locales.json'),'utf8')).locales;
-assert.deepEqual(languages.slice().sort(),fs.readdirSync(path.join(root,'Sunshine/assets/web/assets/locale')).filter(f=>f.endsWith('.json')).map(f=>f.slice(0,-5)).sort());
+assert.ok(!fs.existsSync(path.join(publish, 'Sunshine')), 'Standalone backend must not be packaged');
+for (const directory of ['remoteidd-pkg', 'osmspad-pkg'])
+  assert.ok(!fs.existsSync(path.join(publish, directory)), 'Experimental package must not be distributed: ' + directory);
+verifyApolloPackage(path.join(publish, 'Apollo'));
+result.webAssets = {
+  entrypoints: verifyWebEntrypoints(source),
+  build: verifyWebAssets(source, build, 'build'),
+  publish: verifyWebAssets(source, path.join(publish, 'wwwroot'), 'publish'),
+};
 for (const lang of languages) {
   const relative = 'locales/' + lang + '.json';
   const original = path.join(source,relative);
-  const built = path.join(build,relative);
   const published = path.join(publish,'wwwroot',relative);
-  assert.equal(hash(original),hash(built), 'build:' + relative);
-  assert.equal(hash(original),hash(published), 'publish:' + relative);
   result.dictionaries.push({ language:lang,keys:Object.keys(JSON.parse(fs.readFileSync(original,'utf8'))).length,path:'/locales/'+lang+'.json',sha256:hash(published) });
 }
-for (const relative of ['OpenStreamMS.exe','OpenStreamMS.dll','hostfxr.dll','coreclr.dll','FreeRDP/wfreerdp.exe','Sunshine/sunshine.exe','steam/osms-steamhook.dll','steam/osms-steam.exe','remoteidd-pkg/RemoteIdd.dll','remoteidd-pkg/RemoteIdd.inf','remoteidd-pkg/RemoteIdd.cat','remoteidd-pkg/RemoteIdd.cer','remoteidd-pkg/OsmsRdsProvider.dll','remoteidd-pkg/install.ps1','remoteidd-pkg/uninstall.ps1','remoteidd-pkg/termservice.ps1']) {
+for (const relative of ['OpenStreamMS.exe','OpenStreamMS.dll','hostfxr.dll','coreclr.dll','FreeRDP/wfreerdp.exe','Apollo/sunshine.exe','steam/osms-steamhook.dll','steam/osms-steam.exe']) {
   assert.ok(fs.existsSync(path.join(publish,relative)), 'Missing package file:' + relative);
   result.package.push(relative);
 }

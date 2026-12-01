@@ -2,9 +2,8 @@
 :: Compila y prueba RemoteIdd sin instalar el WDK: usa el paquete NuGet oficial
 :: Microsoft.Windows.WDK.x64, descomprimido en una caché del usuario.
 :: Uso: build.cmd [carpeta de salida]
-::   1) compila y ejecuta test\SharedFrameTest.exe (si falla, para)
-::   2) compila y ejecuta RemoteIddPerf.exe: rendimiento entre procesos en la GPU real
-::      (se salta con la variable RIDD_NOPERF=1, p. ej. en una máquina sin GPU)
+::   1) compila y ejecuta las pruebas portables
+::   2) compila y ejecuta NamedFrameGpuTest.exe (RIDD_SKIP_GPU_TESTS=1 omite ejecución)
 ::   2b) compila y prueba el proveedor de protocolo (OsmsRdsProvider.dll)
 ::   3) compila RemoteIdd.dll (IddCx 1.4, UMDF 2.31) y sella + valida RemoteIdd.inf
 :: No firma ni instala nada.
@@ -31,15 +30,17 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 set OBJ=%TEMP%\osms-remoteidd-obj
 if not exist "%OBJ%" mkdir "%OBJ%"
 
-:: ---- 1) test del contrato SharedFrame.h (no necesita WDK) ----
-cl /nologo /utf-8 /O2 /W4 /WX /EHsc /std:c++17 /Fo"%OBJ%\\" "%~dp0test\SharedFrameTest.cpp" /Fe"%OBJ%\SharedFrameTest.exe" || exit /b 1
-"%OBJ%\SharedFrameTest.exe" || exit /b 1
+:: ---- tests portables (no necesitan WDK ni GPU) ----
+for %%t in (SessionBindingTest InstanceSessionTest MonitorLayoutTest LoopbackAddressTest NamedTextureNameTest NamedFrameContractTest CaptureAdmissionTest CaptureTimingTest CommittedCaptureModeTest) do (
+    cl /nologo /utf-8 /O2 /W4 /WX /EHsc /std:c++17 /UNDEBUG /Fo"%OBJ%\\" "%~dp0test\%%t.cpp" /Fe"%OBJ%\%%t.exe" || exit /b 1
+    "%OBJ%\%%t.exe" || exit /b 1
+)
 
-:: ---- 1b) test de rendimiento (no necesita WDK) ----
+:: ---- GPU transport qualification (no WDK) ----
 cl /nologo /utf-8 /O2 /W4 /WX /EHsc /std:c++17 /DUNICODE /D_UNICODE /Fo"%OBJ%\\" ^
-  "%~dp0test\PerfTest.cpp" "%~dp0FramePublisher.cpp" "%~dp0FrameConsumer.cpp" ^
-  /Fe"%OUT%\RemoteIddPerf.exe" /link d3d11.lib dxgi.lib avrt.lib advapi32.lib || exit /b 1
-if not "%RIDD_NOPERF%"=="1" "%OUT%\RemoteIddPerf.exe" || exit /b 1
+  "%~dp0test\NamedFrameGpuTest.cpp" "%~dp0NamedTextureShare.cpp" "%~dp0NamedFramePublisher.cpp" "%~dp0NamedFrameConsumer.cpp" ^
+  /Fe"%OUT%\NamedFrameGpuTest.exe" /link d3d11.lib dxgi.lib advapi32.lib bcrypt.lib || exit /b 1
+if not "%RIDD_SKIP_GPU_TESTS%"=="1" "%OUT%\NamedFrameGpuTest.exe" || exit /b 1
 
 :: ---- 1c) proveedor de protocolo RDS: test con objetos falsos + DLL ----
 cl /nologo /utf-8 /O2 /W4 /WX /EHsc /std:c++17 /DUNICODE /D_UNICODE /Fo"%OBJ%\\" ^
@@ -65,20 +66,23 @@ if not exist "%WINC%\um\iddcx\1.4\IddCx.h" (
 )
 
 :: ---- 3) driver ----
+:: Lab build only: default remains one monitor.
+set RIDD_TOPOLOGY_DEFINE=
+if "%RIDD_DUAL_MONITOR%"=="1" set RIDD_TOPOLOGY_DEFINE=/DOSMS_REMOTEIDD_DUAL_MONITOR
+cl /nologo /utf-8 /c /O2 /W4 /WX /EHsc /std:c++17 /MT /GS /guard:cf /Zi /Fo"%OBJ%\\" ^
+  /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
+  "%~dp0NamedTextureShare.cpp" "%~dp0NamedFramePublisher.cpp" "%~dp0NamedCaptureWorker.cpp" || exit /b 1
 :: C4324 sale de las cabeceras de WDF (wdfrequest.h), no del código del driver.
 cl /nologo /utf-8 /c /O2 /W4 /WX /wd4324 /EHsc /std:c++17 /MT /GS /guard:cf /Zi /Fo"%OBJ%\\" /Fd"%OBJ%\\" ^
   /DUNICODE /D_UNICODE /D_WINDLL /DWIN32_LEAN_AND_MEAN ^
   /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=31 /DUMDF_USING_NTSTATUS ^
-  /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 ^
+  /DIDDCX_VERSION_MAJOR=1 /DIDDCX_VERSION_MINOR=4 /DIDDCX_MINIMUM_VERSION_REQUIRED=4 %RIDD_TOPOLOGY_DEFINE% ^
   /I"%WINC%\um\iddcx\1.4" /I"%W%\Include\wdf\umdf\2.31" /I"%WINC%\um" /I"%WINC%\shared" ^
   "%~dp0Driver.cpp" || exit /b 1
-:: FramePublisher no es código UMDF: sin UMDF_USING_NTSTATUS (ocultaría los STATUS_* de winnt.h).
-cl /nologo /utf-8 /c /O2 /W4 /WX /EHsc /std:c++17 /MT /GS /guard:cf /Zi /Fo"%OBJ%\\" /Fd"%OBJ%\\" ^
-  /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN "%~dp0FramePublisher.cpp" || exit /b 1
 link /nologo /DLL /OUT:"%OUT%\RemoteIdd.dll" /PDB:"%OUT%\RemoteIdd.pdb" /DEBUG /INCREMENTAL:NO /GUARD:CF ^
-  /NODEFAULTLIB:kernel32.lib "%OBJ%\Driver.obj" "%OBJ%\FramePublisher.obj" ^
+  /NODEFAULTLIB:kernel32.lib "%OBJ%\Driver.obj" "%OBJ%\NamedTextureShare.obj" "%OBJ%\NamedFramePublisher.obj" "%OBJ%\NamedCaptureWorker.obj" ^
   "%W%\Lib\wdf\umdf\x64\2.31\WdfDriverStubUm.lib" "%WLIB%\iddcx\1.4\iddcxstub.lib" ^
-  OneCoreUAP.lib d3d11.lib dxgi.lib avrt.lib ntdll.lib || exit /b 1
+  OneCoreUAP.lib d3d11.lib dxgi.lib avrt.lib ntdll.lib advapi32.lib bcrypt.lib || exit /b 1
 del /q "%OUT%\RemoteIdd.lib" "%OUT%\RemoteIdd.exp" 2>nul
 
 :: ---- 4) INF sellado y validado ----
@@ -87,10 +91,10 @@ copy /y "%~dp0RemoteIdd.inf" "%OUT%\RemoteIdd.inf" >nul
 :: España rechazaba el INF ("DriverVer set to a date in the future").
 for /f %%d in ('powershell -NoProfile -Command "(Get-Date).ToUniversalTime().ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)"') do set DRIVER_DATE=%%d
 "%W%\bin\10.0.26100.0\x64\stampinf.exe" -f "%OUT%\RemoteIdd.inf" -a amd64 -u 2.31.0 -d %DRIVER_DATE% -v 0.1.0.0 >nul || exit /b 1
-:: /u y no /w: /w (driver aislado) exige que el binario de cada servicio salga de un CopyFiles,
-:: y el reflector de UMDF (WUDFRd.sys) es de Windows. Se declara en el INF porque WUDFRD.inf
-:: no viene en Windows 10 (ver RemoteIdd.inf); rdpidd.inf de Windows hace lo mismo.
+:: Universal INF validation covers both targets. Enforce Windows Driver
+:: package isolation from Windows 11, where the OS supplies WUDFRD.inf.
 "%W%\tools\10.0.26100.0\x64\infverif.exe" /u "%OUT%\RemoteIdd.inf" || exit /b 1
+"%W%\tools\10.0.26100.0\x64\infverif.exe" /w /wbuild 10.0.22000 "%OUT%\RemoteIdd.inf" || exit /b 1
 
 echo RemoteIdd compilado en %OUT% (sin firmar, sin instalar).
 exit /b 0

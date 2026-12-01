@@ -2,7 +2,7 @@
   "GroupService": "Szolgáltatás:",
   "TaskStartService": "Indítsa el a szolgáltatást közvetlenül a telepítés után",
   "IconComment": "OpenStreamMS kezelőpanel",
-  "StatusInstallService": "A Windows szolgáltatás regisztrálása és illesztőprogramok telepítése (ViGEmBus, HidHide)...",
+  "StatusInstallService": "A Windows szolgáltatás regisztrálása...",
   "StatusRemoveRemoteIdd": "Az előző kijelző-illesztőprogram eltávolítása (RemoteIdd)...",
   "StatusInstallRemoteIdd": "A munkaállomás kijelző-illesztőprogramjának telepítése (RemoteIdd)...",
   "StatusStartService": "A szolgáltatás indítása...",

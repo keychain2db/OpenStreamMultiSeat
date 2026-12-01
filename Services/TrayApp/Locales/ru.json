@@ -19,9 +19,6 @@
   "state.Error": "Ошибка",
   "pair.title": "Запрос сопряжения",
   "pair.body": "{0} запрашивает сопряжение с «{1}». Нажмите, чтобы ввести PIN-код.",
-  "pair.tvNamed": "Телевизор {0}",
-  "pair.tvAt": "Телевизор по адресу {0}",
   "pair.deviceAt": "Устройство по адресу {0}",
-  "pair.tv": "Телевизор с Moonlight WebRTC",
   "pair.device": "Устройство Moonlight"
 }

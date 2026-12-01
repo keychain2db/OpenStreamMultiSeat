@@ -10,30 +10,139 @@ const Metrics = {
   last: null,
   hist: {},          // id de sesión (o 'system') → { cpu: [], gpu: [] }
   MAX: 60,           // 2 minutos de historia
+  INTERVAL: 2000,
+  historyAt: null,
+  graphAgeSlots: 0, // trailing slots without a replacement observation
   timer: null,
+  request: null,
 
   start() {
     if (this.timer) return;
     this.poll();
-    this.timer = setInterval(whenVisible(() => this.poll()), 2000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.poll(); });
+    this.timer = setInterval(whenVisible(() => this.poll()), this.INTERVAL);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        const previous = this.request;
+        this.request = null;
+        previous?.abort();
+      }
+      else { this.paintHistoryAge(); this.poll(); }
+    });
   },
 
   async poll() {
-    const res = await api('GET', '/api/metrics');
-    if (!res || !res.ok) return;
-    const m = await res.json();
-    this.last = m;
-    this.push('system', m.cpu, m.gpu);
-    for (const [id, s] of Object.entries(m.sessions || {})) this.push(id, s.cpu, s.gpu);
-    // Historia de sesiones que ya no están en marcha: fuera.
-    for (const id of Object.keys(this.hist))
-      if (id !== 'system' && !(m.sessions || {})[id]) delete this.hist[id];
+    // Timer ticks and visibility changes can overlap a slow request.
+    if (document.hidden) return;
+    this.expireSnapshot(performance.now());
+    if (this.request) { this.paintHistoryAge(); return; }
+    const controller = new AbortController();
+    this.request = controller;
+    const cancelled = new Promise(resolve => {
+      controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+    });
+    const deadline = setTimeout(() => controller.abort(), 8000);
+    let accepted = false;
+    try {
+      // Race the entire read, including body decoding, against cancellation.
+      // A retired transport may still settle, but cannot publish a sample.
+      const read = async () => {
+        const res = await api('GET', '/api/metrics', undefined, controller.signal);
+        if (controller.signal.aborted || !res || !res.ok) return null;
+        return res.json();
+      };
+      const m = await Promise.race([read(), cancelled]);
+      if (controller.signal.aborted || document.hidden || !this.validSample(m)) return;
+      const replace = this.advanceHistory(performance.now());
+      this.last = m;
+      this.graphAgeSlots = 0;
+      accepted = true;
+      this.push('system', m.cpu, m.gpu, replace);
+      for (const [id, s] of Object.entries(m.sessions)) this.push(id, s.cpu, s.gpu, replace);
+      // Historia de sesiones que ya no están en marcha: fuera.
+      for (const id of Object.keys(this.hist))
+        if (id !== 'system' && !Object.hasOwn(m.sessions, id)) delete this.hist[id];
+      this.paint();
+    } catch {
+      // Sampling is best effort; a failed poll must not stop later ticks.
+    } finally {
+      clearTimeout(deadline);
+      // A visibility change may already have installed a replacement request.
+      if (this.request === controller) {
+        this.request = null;
+        if (!accepted && !document.hidden) this.paintHistoryAge();
+      }
+    }
+  },
+
+  validSample(m) {
+    // Match MetricsDto and SessionMetricsDto before changing any history.
+    const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const nullablePercent = value => value === null || (Number.isFinite(value) && value >= 0 && value <= 100);
+    const nullableString = value => value === null || typeof value === 'string';
+    const counters = value => record(value) && nullablePercent(value.cpu) &&
+      nullablePercent(value.gpu) && nullablePercent(value.gpuEncode);
+    if (!counters(m) || !Number.isFinite(m.memUsedGb) || !Number.isFinite(m.memTotalGb) ||
+        m.memUsedGb < 0 || m.memTotalGb < m.memUsedGb || !record(m.sessions)) return false;
+    return Object.entries(m.sessions).every(([id, s]) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) &&
+      counters(s) && nullableString(s.encoder) && nullableString(s.encoderFamily) &&
+      typeof s.software === 'boolean' && typeof s.encoderActive === 'boolean');
+  },
+
+  expireSnapshot(now) {
+    // A failed or stalled poll must not leave old readings on screen forever.
+    if (this.historyAt === null || now - this.historyAt < this.MAX * this.INTERVAL) return;
+    this.last = null;
+    this.hist = {};
+    this.historyAt = null;
+    this.graphAgeSlots = 0;
     this.paint();
   },
 
-  push(id, cpu, gpu) {
+  paintHistoryAge() {
+    const now = performance.now();
+    this.expireSnapshot(now);
+    if (this.historyAt === null) return;
+    // Age only the rendered graph; a failed poll must not alter the accepted
+    // snapshot or the history clock used to place the next successful sample.
+    const slots = Math.min(this.MAX, Math.floor(now / this.INTERVAL) - Math.floor(this.historyAt / this.INTERVAL));
+    if (slots === this.graphAgeSlots) return;
+    this.graphAgeSlots = slots;
+    this.paint();
+  },
+
+  advanceHistory(now) {
+    // Anchor graph slots to the monotonic clock, not the last response.
+    // A rapid refresh replaces its slot; response jitter cannot hide missed slots.
+    let replace = false;
+    if (this.historyAt !== null) {
+      const slots = Math.floor(now / this.INTERVAL) - Math.floor(this.historyAt / this.INTERVAL);
+      if (slots >= this.MAX) this.hist = {};
+      else if (slots === 0) replace = true;
+      else if (slots > 1) {
+        // Insert missed slots as one batch, trimming each bounded history once
+        // instead of shifting every full array for each missing observation.
+        const gaps = Array(slots - 1).fill(null);
+        for (const h of Object.values(this.hist)) {
+          for (const values of [h.cpu, h.gpu]) {
+            const discard = values.length + gaps.length - this.MAX;
+            if (discard > 0) values.splice(0, discard);
+            values.push(...gaps);
+          }
+        }
+      }
+    }
+    this.historyAt = now;
+    return replace;
+  },
+
+  push(id, cpu, gpu, replace = false) {
     const h = this.hist[id] || (this.hist[id] = { cpu: [], gpu: [] });
+    if (replace && h.cpu.length) {
+      h.cpu[h.cpu.length - 1] = cpu ?? null;
+      h.gpu[h.gpu.length - 1] = gpu ?? null;
+      return;
+    }
     h.cpu.push(cpu ?? null); h.gpu.push(gpu ?? null);
     if (h.cpu.length > this.MAX) { h.cpu.shift(); h.gpu.shift(); }
   },
@@ -48,8 +157,16 @@ const Metrics = {
       if (strip.dataset.html !== html) { strip.dataset.html = html; strip.innerHTML = html; }
       strip.hidden = !html;
     }
-    document.querySelectorAll('[data-metrics]').forEach(el => {
-      const s = sessions.find(x => x.id === el.dataset.metrics);
+    const cards = document.querySelectorAll('[data-metrics]');
+    if (!cards.length) return;
+    // Index once per repaint; preserve the first matching session, as find did.
+    const bySession = new Map();
+    for (const s of sessions) {
+      const id = s.id;
+      if (!bySession.has(id)) bySession.set(id, s);
+    }
+    cards.forEach(el => {
+      const s = bySession.get(el.dataset.metrics);
       const html = s ? metricsInner(s) : '';
       if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
     });
@@ -60,21 +177,42 @@ function pct(v) { return v == null ? '—' : `${Math.round(v)}%`; }
 
 // Gráfica de línea de los últimos 2 minutos (0-100 %).
 function sparkline(values, cls) {
-  const pts = values.map((v, i) => v == null ? null : [i, v]).filter(Boolean);
-  if (pts.length < 2) return '';
   const w = 64, h = 18, n = Metrics.MAX - 1;
-  const d = pts.map(([i, v], k) =>
-    `${k ? 'L' : 'M'}${(w - (values.length - 1 - i) * (w / n)).toFixed(1)},${(h - 1 - Math.min(100, v) / 100 * (h - 2)).toFixed(1)}`).join('');
-  return `<svg class="spark ${cls}" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><path d="${d}"/></svg>`;
+  // Age the rendered window without copying history or visiting empty trailing slots.
+  const age = Metrics.graphAgeSlots, end = values.length;
+  const start = age ? Math.max(0, end + age - Metrics.MAX) : 0;
+  // Missing measurements break the line; isolated observations remain visible.
+  const markers = [];
+  let d = '';
+  for (let i = start; i < end; i++) {
+    const v = values[i];
+    if (v == null) continue;
+    const x = (w - (end + age - 1 - i) * (w / n)).toFixed(1);
+    const y = (h - 1 - Math.min(100, v) / 100 * (h - 2)).toFixed(1);
+    const first = i === start || values[i - 1] == null;
+    if (first && (i === end - 1 || values[i + 1] == null)) {
+      markers.push(`<circle cx="${x}" cy="${y}" r="1"/>`);
+      continue;
+    }
+    d += `${first ? 'M' : 'L'}${x},${y}`;
+  }
+  if (!d && !markers.length) return '';
+  return `<svg class="spark ${cls}" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">${d ? `<path d="${d}"/>` : ''}${markers.join('')}</svg>`;
 }
 
 // "hevc_nvenc" → "HEVC · NVENC"; "libx264" → "H.264 · CPU".
 function encoderLabel(name) {
   if (!name) return '';
   const n = name.toLowerCase();
-  const codec = n.includes('av1') ? 'AV1' : n.includes('hevc') || n.includes('265') ? 'HEVC' : 'H.264';
-  const hw = n.includes('nvenc') ? 'NVENC' : n.includes('qsv') ? 'Quick Sync' : n.includes('amf') ? 'AMF'
-           : n.startsWith('lib') ? 'CPU' : n.includes('mf') ? 'Media Foundation' : name;
+  if (n === 'libx264') return 'H.264 · CPU';
+  if (n === 'libx265') return 'HEVC · CPU';
+  if (n === 'libsvtav1') return 'AV1 · CPU';
+  const match = /^(h264|h265|hevc|av1)_(nvenc|qsv|amf|mf|vaapi|videotoolbox)$/.exec(n);
+  // Unknown names are observations, not evidence of a particular codec or accelerator.
+  if (!match) return name;
+  const codec = { h264: 'H.264', h265: 'HEVC', hevc: 'HEVC', av1: 'AV1' }[match[1]];
+  const hw = { nvenc: 'NVENC', qsv: 'Quick Sync', amf: 'AMF', mf: 'Media Foundation',
+    vaapi: 'VAAPI', videotoolbox: 'VideoToolbox' }[match[2]];
   return `${codec} · ${hw}`;
 }
 
@@ -88,28 +226,36 @@ function metricsInner(s) {
   const m = Metrics.session(s.id);
   if (!m) return `<span class="metric metric-wait">${esc(t('metrics.waiting'))}</span>`;
   const h = Metrics.hist[s.id] || { cpu: [], gpu: [] };
-  const enc = m.encoder
-    ? `<span class="chip chip-encoder${m.software ? ' warn' : ''}" title="${esc(t(m.encoderActive ? 'metrics.encoderActive' : 'metrics.encoderFound', { name: m.encoder }))}">${uiIcon('screen')}${esc(encoderLabel(m.encoder))}</span>`
+  // Keep the accepted history, but do not present a missed observation as live.
+  const current = Metrics.graphAgeSlots === 0 ? m : null;
+  const enc = current?.encoder
+    ? `<span class="chip chip-encoder${current.software ? ' warn' : ''}" title="${esc(t(current.encoderActive ? 'metrics.encoderActive' : 'metrics.encoderFound', { name: current.encoder }))}">${uiIcon('screen')}${esc(encoderLabel(current.encoder))}</span>`
     : '';
   return `
-    <span class="metric" title="${esc(t('metrics.cpu_title'))}"><span class="metric-k">CPU</span><b>${pct(m.cpu)}</b>${sparkline(h.cpu, 'spark-cpu')}</span>
-    <span class="metric" title="${esc(t('metrics.gpu_title'))}"><span class="metric-k">GPU</span><b>${pct(m.gpu)}</b>${sparkline(h.gpu, 'spark-gpu')}</span>
-    ${m.gpuEncode != null ? `<span class="metric" title="${esc(t('metrics.enc_title'))}"><span class="metric-k">${esc(t('metrics.enc'))}</span><b>${pct(m.gpuEncode)}</b></span>` : ''}
+    <span class="metric" title="${esc(t('metrics.cpu_title'))}"><span class="metric-k">CPU</span><b>${pct(current?.cpu)}</b>${sparkline(h.cpu, 'spark-cpu')}</span>
+    <span class="metric" title="${esc(t('metrics.gpu_title'))}"><span class="metric-k">GPU</span><b>${pct(current?.gpu)}</b>${sparkline(h.gpu, 'spark-gpu')}</span>
+    ${current?.gpuEncode != null ? `<span class="metric" title="${esc(t('metrics.enc_title'))}"><span class="metric-k">${esc(t('metrics.enc'))}</span><b>${pct(current.gpuEncode)}</b></span>` : ''}
     ${enc}
-    ${m.software ? `<div class="card-warning metric-warning" role="alert">${esc(t('metrics.software', { name: m.encoder }))}</div>` : ''}`;
+    ${!current ? `<span class="metric metric-wait">${esc(t('metrics.waiting'))}</span>` : ''}
+    ${current?.software && current.encoderActive ? `<div class="card-warning metric-warning" role="alert">${esc(t('metrics.software', { name: current.encoder }))}</div>` : ''}`;
 }
 
 // Uso del equipo en la barra de arriba.
 function resStripHtml() {
   const m = Metrics.last;
-  if (!m || (m.cpu == null && m.gpu == null)) return '';
+  if (!m) return '';
+  const current = Metrics.graphAgeSlots === 0 ? m : null;
   const h = Metrics.hist.system || { cpu: [], gpu: [] };
+  const cpuGraph = sparkline(h.cpu, 'spark-cpu'), gpuGraph = sparkline(h.gpu, 'spark-gpu');
+  // A valid observation can have no counters; retain any visible historical graph.
+  if (m.cpu == null && m.gpu == null && m.gpuEncode == null && !m.memTotalGb && !cpuGraph && !gpuGraph) return '';
   const level = v => v == null ? '' : v >= 90 ? ' hot' : v >= 70 ? ' warm' : '';
   return `
-    <span class="res-item${level(m.cpu)}" title="${esc(t('metrics.system_title'))}"><span class="metric-k">CPU</span><b>${pct(m.cpu)}</b>${sparkline(h.cpu, 'spark-cpu')}</span>
-    <span class="res-item${level(m.gpu)}" title="${esc(t('metrics.system_title'))}"><span class="metric-k">GPU</span><b>${pct(m.gpu)}</b>${sparkline(h.gpu, 'spark-gpu')}</span>
-    ${m.gpuEncode != null ? `<span class="res-item" title="${esc(t('metrics.enc_title'))}"><span class="metric-k">${esc(t('metrics.enc'))}</span><b>${pct(m.gpuEncode)}</b></span>` : ''}
-    ${m.memTotalGb ? `<span class="res-item res-ram" title="${esc(t('metrics.ram_title'))}"><span class="metric-k">RAM</span><b>${esc(t('metrics.ramValue', { used: m.memUsedGb.toFixed(1), total: Math.round(m.memTotalGb) }))}</b></span>` : ''}`;
+    <span class="res-item${level(current?.cpu)}" title="${esc(t('metrics.system_title'))}"><span class="metric-k">CPU</span><b>${pct(current?.cpu)}</b>${cpuGraph}</span>
+    <span class="res-item${level(current?.gpu)}" title="${esc(t('metrics.system_title'))}"><span class="metric-k">GPU</span><b>${pct(current?.gpu)}</b>${gpuGraph}</span>
+    ${current?.gpuEncode != null ? `<span class="res-item" title="${esc(t('metrics.enc_title'))}"><span class="metric-k">${esc(t('metrics.enc'))}</span><b>${pct(current.gpuEncode)}</b></span>` : ''}
+    ${current?.memTotalGb ? `<span class="res-item res-ram" title="${esc(t('metrics.ram_title'))}"><span class="metric-k">RAM</span><b>${esc(t('metrics.ramValue', { used: current.memUsedGb.toFixed(1), total: Math.round(current.memTotalGb) }))}</b></span>` : ''}
+    ${!current ? `<span class="res-item metric-wait">${esc(t('metrics.waiting'))}</span>` : ''}`;
 }
 
 // ── Pasos del arranque ─────────────────────────────────────────────────────

@@ -75,7 +75,12 @@
     };
   }
 
+  let appliedAccent;
   function applyAccent(root, t) {
+    // HUD snapshots repeatedly preview the same appearance. Only this module
+    // owns these root overrides; avoid recalculating and rewriting them.
+    const key = theme === 'windows' ? `${t}:${win.accent || ''}` : 'default';
+    if (key === appliedAccent) return;
     const tokens = theme === 'windows' && win.accent ? accentTokens(win.accent, t === 'light') : null;
     for (const name of ACCENT_VARS) {
       if (tokens) root.style.setProperty(name, tokens[name]);
@@ -83,6 +88,7 @@
     }
     if (theme === 'windows') root.dataset.accent = 'windows';
     else delete root.dataset.accent;
+    appliedAccent = key;
   }
 
   // Pide al servicio el acento y el modo de Windows (solo con el tema "windows"; sin sesión
@@ -91,11 +97,25 @@
   function refreshWindows(force) {
     if (theme !== 'windows' && !force) return Promise.resolve(win);
     if (winFetch) return winFetch;
-    winFetch = fetch('/api/settings/windows-appearance', { credentials: 'same-origin', cache: 'no-store' })
-      .then(r => r.ok ? r.json() : null)
+    const controller = new AbortController();
+    const cancelled = new Promise(resolve => {
+      controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+    });
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const read = Promise.resolve()
+      .then(() => controller.signal.aborted ? null : fetch('/api/settings/windows-appearance', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal }))
+      .then(r => !controller.signal.aborted && r?.ok ? r.json() : null);
+    // A retired request must not retain refresh ownership or publish late data.
+    winFetch = Promise.race([read, cancelled])
       .then(v => {
-        if (!v) return win;
-        const next = { accent: hexRgb(v.accent) ? v.accent : null, light: typeof v.lightTheme === 'boolean' ? v.lightTheme : null };
+        if (controller.signal.aborted) return win;
+        // Match WindowsAppearanceResponse: both fields are present and nullable.
+        // A malformed response must not discard the last usable appearance.
+        if (!v || Array.isArray(v) || typeof v !== 'object' ||
+            !Object.hasOwn(v, 'accent') || !Object.hasOwn(v, 'lightTheme') ||
+            (v.accent !== null && (typeof v.accent !== 'string' || !hexRgb(v.accent))) ||
+            (v.lightTheme !== null && typeof v.lightTheme !== 'boolean')) return win;
+        const next = { accent: v.accent, light: v.lightTheme };
         if (next.accent !== win.accent || next.light !== win.light) {
           win = next;
           try { localStorage.setItem(KEY_WIN, JSON.stringify(win)); } catch { /* modo privado */ }
@@ -105,7 +125,7 @@
         return win;
       })
       .catch(() => win)
-      .finally(() => { winFetch = null; });
+      .finally(() => { clearTimeout(timer); winFetch = null; });
     return winFetch;
   }
 
@@ -135,7 +155,7 @@
       const color = getComputedStyle(bar && bar.offsetParent !== null ? bar : document.body).backgroundColor;
       try { host.postMessage({ type: 'theme', color, dark: t !== 'light' }); } catch { /* sin ventana */ }
     }
-    Rain.update(t === 'matrix' && fx === 'full');
+    Rain.update(t === 'matrix' && fx === 'full' && !document.hidden);
   }
 
   // ── Lluvia de caracteres del tema Matrix ──────────────────────────────────
@@ -147,7 +167,12 @@
       else if (!on && this.canvas) this.stop();
     },
     start() {
-      const c = this.canvas = document.createElement('canvas');
+      const c = document.createElement('canvas');
+      // Canvas 2D is optional; keep the static theme if unavailable.
+      let ctx;
+      try { ctx = c.getContext('2d'); } catch { return; }
+      if (!ctx) return;
+      this.canvas = c;
       c.className = 'matrix-rain';
       c.setAttribute('aria-hidden', 'true');
       document.body.prepend(c);
@@ -160,7 +185,6 @@
       resize();
       this.onResize = resize;
       addEventListener('resize', resize);
-      const ctx = c.getContext('2d');
       this.timer = setInterval(() => {
         if (document.hidden) return;
         ctx.fillStyle = 'rgba(0,0,0,.08)';
@@ -180,6 +204,9 @@
       removeEventListener('resize', this.onResize);
       this.canvas.remove();
       this.canvas = null;
+      this.timer = null;
+      this.onResize = null;
+      this.drops = [];
     },
   };
 
@@ -190,11 +217,15 @@
     if (e.key === KEY_THEME) theme = read(KEY_THEME, THEMES, 'system');
     if (e.key === KEY_FX) effects = read(KEY_FX, EFFECTS, 'auto');
     if (e.key === KEY_THEME || e.key === KEY_FX) apply();
+    if (e.key === KEY_THEME) refreshWindows();
   });
   // Hasta que exista <body> no se puede poner el canvas ni leer el color de fondo
   document.addEventListener('DOMContentLoaded', () => { apply(); refreshWindows(); });
   // Al volver a la pestaña, por si se cambió el acento o el modo en Windows
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshWindows(); });
+  document.addEventListener('visibilitychange', () => {
+    Rain.update(resolvedTheme() === 'matrix' && resolvedEffects() === 'full' && !document.hidden);
+    if (!document.hidden) refreshWindows();
+  });
 
   window.Theme = {
     THEMES, EFFECTS,

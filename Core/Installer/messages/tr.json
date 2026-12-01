@@ -2,7 +2,7 @@
   "GroupService": "Hizmeti:",
   "TaskStartService": "Hizmeti kurulumdan hemen sonra başlatın",
   "IconComment": "OpenStreamMS kontrol paneli",
-  "StatusInstallService": "Windows hizmetini kaydetme ve sürücüleri yükleme (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Windows hizmetini kaydetme...",
   "StatusRemoveRemoteIdd": "Önceki ekran sürücüsü kaldırılıyor (RemoteIdd)...",
   "StatusInstallRemoteIdd": "İş istasyonu ekran sürücüsünü yükleme (RemoteIdd)...",
   "StatusStartService": "Hizmet başlatılıyor...",

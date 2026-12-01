@@ -19,9 +19,6 @@
   "state.Error": "错误",
   "pair.title": "配对请求",
   "pair.body": "{0} 想要与“{1}”配对。点击进入PIN。",
-  "pair.tvNamed": "电视 {0}",
-  "pair.tvAt": "{0} 的电视",
   "pair.deviceAt": "{0} 处的设备",
-  "pair.tv": "带有 Moonlight WebRTC 的电视",
   "pair.device": "Moonlight 设备"
 }

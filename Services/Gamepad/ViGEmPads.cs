@@ -88,8 +88,13 @@ internal sealed class ViGEmPads : IDisposable
     public void Destroy(uint id)
     {
         IXbox360Controller? pad;
-        lock (_lock) { if (!_pads.Remove(id, out pad)) return; }
-        try { pad.Disconnect(); } catch { /* ya desenchufado */ }
+        lock (_lock) { if (!_pads.TryGetValue(id, out pad)) return; }
+        // The native disconnect API can fail for reasons other than an
+        // already absent device. Do not report retirement or discard the
+        // target reference until it returns successfully. Do not hold the
+        // collection lock while the library unregisters feedback callbacks.
+        pad.Disconnect();
+        lock (_lock) _pads.Remove(id);
     }
 
     public void Dispose()

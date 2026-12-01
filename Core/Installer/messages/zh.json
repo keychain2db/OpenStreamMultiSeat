@@ -2,7 +2,7 @@
   "GroupService": "服务：",
   "TaskStartService": "安装后立即启动服务",
   "IconComment": "OpenStreamMS 控制面板",
-  "StatusInstallService": "注册 Windows 服务并安装驱动程序（ViGEmBus、HidHide）...",
+  "StatusInstallService": "注册 Windows 服务...",
   "StatusRemoveRemoteIdd": "正在删除以前的显示驱动程序 (RemoteIdd)...",
   "StatusInstallRemoteIdd": "正在安装工作站显示驱动程序 (RemoteIdd)...",
   "StatusStartService": "正在启动服务...",

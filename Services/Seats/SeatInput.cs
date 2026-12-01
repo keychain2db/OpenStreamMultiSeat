@@ -31,6 +31,9 @@ internal static class SeatInputRouter
     private static readonly ConcurrentDictionary<IntPtr, string> _portOf = new();
 
     private static Thread? _thread;
+    private static TaskCompletionSource? _ready;
+    private static int _preparations;
+    private static bool _retiring;
     private static IntPtr _hwnd;
     private static uint _threadId;
 
@@ -48,19 +51,58 @@ internal static class SeatInputRouter
     public static int Routed;
     private const uint WM_APP_STOP = 0x8001;
 
+    // Prepare the one native receiver before acknowledging presentation setup.
+    // Do not publish an input route until the ACK packet has been written.
+    internal static IDisposable Prepare()
+    {
+        Task startup;
+        lock (_lock)
+        {
+            if (_thread is null || !_thread.IsAlive)
+            {
+                if (_preparations != 0) throw new InvalidOperationException("Previous raw input preparation is still active.");
+                _retiring = false;
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _ready = ready;
+                _thread = new Thread(() => Run(ready)) { IsBackground = true, Name = "SeatInputRouter" };
+                try { _thread.Start(); }
+                catch { _thread = null; _ready = null; throw; }
+            }
+            if (_retiring) throw new InvalidOperationException("The previous raw input receiver is still retiring.");
+            _preparations++;
+            startup = _ready!.Task;
+        }
+        try
+        {
+            startup.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            return new Preparation();
+        }
+        catch { ReleasePreparation(); throw; }
+    }
+
+    private sealed class Preparation : IDisposable
+    {
+        private int _disposed;
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) ReleasePreparation(); }
+    }
+
+    private static void ReleasePreparation()
+    {
+        lock (_lock)
+        {
+            _preparations--;
+            StopIfIdle();
+        }
+    }
+
     public static void Register(Guid seatId, IReadOnlyList<SeatDevice> devices, SeatChannel channel)
     {
         lock (_lock)
         {
+            if (_preparations == 0 || _retiring || _thread is not { IsAlive: true } || _ready?.Task.IsCompletedSuccessfully != true)
+                throw new InvalidOperationException("Raw input receiver is not ready.");
             _routes[seatId] = new Route(seatId, devices, channel);
             Rebuild();
-            if (_thread is null)
-            {
-                using var ready = new ManualResetEventSlim();
-                _thread = new Thread(() => Run(ready)) { IsBackground = true, Name = "SeatInputRouter" };
-                _thread.Start();
-                ready.Wait(5000);
-            }
         }
     }
 
@@ -72,12 +114,20 @@ internal static class SeatInputRouter
             if (!_routes.TryGetValue(seatId, out var r) || r.Channel != channel) return;
             _routes.Remove(seatId);
             Rebuild();
-            if (_routes.Count == 0 && _thread is not null)
-            {
-                Native.PostThreadMessage(_threadId, WM_APP_STOP, IntPtr.Zero, IntPtr.Zero);
-                _thread = null;
-            }
+            StopIfIdle();
         }
+    }
+
+    // Called under _lock. A stop message is not evidence that the worker has
+    // exited; keep its Thread until actual completion. Startup failure/timeout
+    // also cannot dispose a readiness event while a worker is about to set it.
+    private static void StopIfIdle()
+    {
+        if (_routes.Count != 0 || _preparations != 0 || _thread is not { IsAlive: true } || _retiring) return;
+        _retiring = true;
+        if (_ready?.Task.IsCompletedSuccessfully == true &&
+            !Native.PostThreadMessage(_threadId, WM_APP_STOP, IntPtr.Zero, IntPtr.Zero))
+            Logger.Warning("[SeatInput] Could not request receiver retirement; replacement refused until it exits.");
     }
 
     private static void Rebuild()
@@ -94,7 +144,7 @@ internal static class SeatInputRouter
     // Estático: la clase de ventana guarda el puntero (ver SeatHost.s_wndProc).
     private static readonly Native.WndProc s_wndProc = WndProc;
 
-    private static void Run(ManualResetEventSlim ready)
+    private static void Run(TaskCompletionSource ready)
     {
         _threadId = Native.GetCurrentThreadId();
         try
@@ -106,29 +156,49 @@ internal static class SeatInputRouter
                 new() { usUsagePage = 1, usUsage = 6 /*teclado*/, dwFlags = Native.RIDEV_INPUTSINK, hwndTarget = _hwnd },
             ];
             if (!Native.RegisterRawInputDevices(devs, (uint)devs.Length, (uint)Marshal.SizeOf<Native.RAWINPUTDEVICE>()))
-                Logger.Warning($"[SeatInput] RegisterRawInputDevices falló: {Marshal.GetLastWin32Error()}");
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot register the seat raw input receiver.");
+            lock (_lock)
+            {
+                if (_retiring) throw new OperationCanceledException("Raw input preparation was retired.");
+                ready.TrySetResult();
+            }
             Logger.Log("[SeatInput] Enrutador de entrada y escudo de consola activos.");
+            while (Native.GetMessage(out var m, IntPtr.Zero, 0, 0) > 0)
+            {
+                if (m.message == WM_APP_STOP) break;
+                Native.TranslateMessage(ref m);
+                Native.DispatchMessage(ref m);
+            }
         }
         catch (Exception ex)
         {
-            Logger.Error($"[SeatInput] No se pudo crear el enrutador de entrada: {ex.Message}");
-            ready.Set();
-            return;
+            ready.TrySetException(ex);
+            Logger.Error($"[SeatInput] No se pudo mantener el enrutador de entrada: {ex.Message}");
         }
-        ready.Set();
-
-        while (Native.GetMessage(out var m, IntPtr.Zero, 0, 0) > 0)
+        finally
         {
-            if (m.message == WM_APP_STOP) break;
-            Native.TranslateMessage(ref m);
-            Native.DispatchMessage(ref m);
+            // Unexpected receiver exit invalidates existing routes. Do not
+            // leave a healthy-looking presentation without its input worker.
+            Route[] lost;
+            lock (_lock)
+            {
+                _retiring = true;
+                lost = _routes.Values.ToArray();
+                _routes.Clear();
+                Rebuild();
+            }
+            foreach (var route in lost)
+                try { route.Channel.Dispose(); } catch { }
+            try { Release(); }
+            finally
+            {
+                if (_hwnd != IntPtr.Zero) Native.DestroyWindow(_hwnd);
+                _hwnd = IntPtr.Zero;
+                _portOf.Clear();
+                _threadId = 0;
+            }
+            Logger.Log("[SeatInput] Enrutador de entrada detenido.");
         }
-
-        Release();
-        Native.DestroyWindow(_hwnd);
-        _hwnd = IntPtr.Zero;
-        _portOf.Clear();
-        Logger.Log("[SeatInput] Enrutador de entrada detenido.");
     }
 
     /// <summary>

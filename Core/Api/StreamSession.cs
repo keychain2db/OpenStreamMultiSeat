@@ -11,8 +11,8 @@ public enum SessionState
 }
 
 /// <summary>
-/// Protocolos que sirve el Sunshine de la sesión (<c>stream_protocol</c> en <c>sunshine.conf</c>,
-/// solo en Sunshine con WebRTC). Los puertos de un protocolo apagado no se abren.
+/// Requested streaming protocols. The current Apollo payload provides GameStream;
+/// WebRTC must remain unavailable until the original transport is ported and qualified.
 /// </summary>
 public enum StreamProtocol
 {
@@ -53,29 +53,6 @@ public static class RdpDisplayScales
     /// <summary>La escala admitida más cercana; 0 o negativa = 100 %.</summary>
     public static int Normalize(int scale) =>
         scale <= 0 ? 100 : Values.MinBy(v => Math.Abs(v - scale));
-}
-
-public static class StreamProtocolExtensions
-{
-    /// <summary>Valor de <c>stream_protocol</c> en <c>sunshine.conf</c>.</summary>
-    public static string ToConfigValue(this StreamProtocol protocol) => protocol switch
-    {
-        StreamProtocol.Moonlight => "moonlight",
-        StreamProtocol.WebRtc    => "webrtc",
-        _                        => "both",
-    };
-
-    /// <summary>Interpreta un valor de <c>stream_protocol</c>; false si no es uno conocido.</summary>
-    public static bool TryParseConfigValue(string? value, out StreamProtocol protocol)
-    {
-        switch (value?.Trim().ToLowerInvariant())
-        {
-            case "moonlight": protocol = StreamProtocol.Moonlight; return true;
-            case "webrtc":    protocol = StreamProtocol.WebRtc;    return true;
-            case "both":      protocol = StreamProtocol.Both;      return true;
-            default:          protocol = StreamProtocol.Both;      return false;
-        }
-    }
 }
 
 public class StreamSession
@@ -174,20 +151,14 @@ public class StreamSession
     /// <summary>Puerto HTTPS del panel de gestión. Derivado: <c>StreamPort + 1</c>.</summary>
     public int          SunshineWebPort  => SunshineStreamPort + 1;
     /// <summary>
-    /// Protocolos que sirve Sunshine. Se puede cambiar en caliente desde OpenStreamMS o desde el
-    /// interruptor de la pestaña Red del panel de Sunshine: el último cambio gana.
+    /// Requested protocol; unavailable transports cannot start.
     /// </summary>
-    public StreamProtocol StreamProtocol    { get; set; } = StreamProtocol.Both;
-    /// <summary>Puerto TCP al que conectan las TVs Moonlight WebRTC (<c>webrtc_port</c>). Defecto: 8000.</summary>
-    public int          WebRtcPort          { get; set; } = SunshinePorts.DefaultWebRtcPort;
-    /// <summary>Primer puerto UDP del vídeo y audio WebRTC (<c>webrtc_media_port_min</c>).</summary>
-    public int          WebRtcMediaPortMin  { get; set; } = SunshinePorts.DefaultWebRtcMediaPortMin;
-    /// <summary>Último puerto UDP del vídeo y audio WebRTC (<c>webrtc_media_port_max</c>).</summary>
-    public int          WebRtcMediaPortMax  { get; set; } = SunshinePorts.DefaultWebRtcMediaPortMin + SunshinePorts.WebRtcMediaPortCount - 1;
-    /// <summary>Si Sunshine atiende a clientes Moonlight.</summary>
-    public bool         MoonlightEnabled    => StreamProtocol != StreamProtocol.WebRtc;
-    /// <summary>Si Sunshine atiende a TVs Moonlight WebRTC.</summary>
-    public bool         WebRtcEnabled       => StreamProtocol != StreamProtocol.Moonlight;
+    public StreamProtocol StreamProtocol    { get; set; } = StreamProtocol.Moonlight;
+    // Preserve the original per-session WebRTC allocation while its server is unavailable.
+    // Zero represents an unassigned value. None of these fields enables a listener.
+    public int WebRtcPort { get; set; }
+    public int WebRtcMediaPortMin { get; set; }
+    public int WebRtcMediaPortMax { get; set; }
     /// <summary>
     /// Nombre que publica Sunshine por mDNS/Moonlight. Si es null o vacío se usa <see cref="Name"/>.
     /// </summary>
@@ -231,6 +202,10 @@ public class StreamSession
     public string?      OriginWebUiAllowed  { get; set; }
     public SessionState State           { get; set; } = SessionState.Created;
     public uint         RdpSessionId    { get; set; }
+    internal OpenStreamMS.Core.Helpers.RdpSessionCreator.RdpLogonBinding? RdpLogon { get; set; }
+    internal OpenStreamMS.Core.Helpers.RemoteIddAdmission? CaptureAdmission;
+    // One outstanding capture recovery per seat, including its readiness wait.
+    internal int CaptureRecoveryPending;
     public int          SunshinePid     { get; set; }
     internal int        FreeRdpPid      { get; set; }   // no expuesto en la API ni persistido
     /// <summary>
@@ -240,6 +215,7 @@ public class StreamSession
     internal int        LifecycleGeneration;
     /// <summary>Protege la comprobación y el cambio de estado al aceptar una orden.</summary>
     internal readonly object LifecycleLock = new();
+    internal readonly OpenStreamMS.Core.Helpers.SunshineRecoveryBudget SunshineRecovery = new();
     /// <summary>Solo un arranque a la vez por sesión: el siguiente espera a que el anterior acabe o se abandone.</summary>
     internal readonly object StartGate = new();
     public DateTime     CreatedAt       { get; set; } = DateTime.UtcNow;
@@ -254,12 +230,11 @@ public class StreamSession
     /// <summary>Paso del arranque en el que falló el último intento (mismos valores que StartPhase). No se persiste.</summary>
     public string?      FailedPhase     { get; set; }
     /// <summary>
-    /// Clientes transmitiendo ahora por Moonlight y por WebRTC (TVs), según el Sunshine de la
-    /// sesión (<see cref="OpenStreamMS.Services.OpenStream.ActiveStreamsMonitor"/>). Null si no se sabe:
+    /// Clientes transmitiendo ahora por Moonlight, según el Apollo de la
+    /// sesión . Null si no se sabe:
     /// sesión parada o Sunshine sin el endpoint. No se persiste.
     /// </summary>
     public int?         ClientsMoonlight { get; set; }
-    public int?         ClientsWebRtc    { get; set; }
     /// <summary>
     /// Sesión compuesta: en vez de una sesión de Windows propia, junta en un stream las pantallas
     /// de 2 a 4 sesiones RDP, cada una en su hueco (<see cref="CompositeSlot"/>; ver

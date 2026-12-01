@@ -7,16 +7,59 @@
 
 let updateStatus = null;
 let updateChecking = false;
+let updateSaving = false;
+let updateLoadFailed = false;
+const UPDATE_REQUEST_TIMEOUT_MS = 30000;
+
+// Only replace the last usable status after validating the response shape.
+async function readUpdateStatus(res) {
+  const st = await res.json();
+  if (!st || typeof st.currentVersion !== 'string' ||
+      typeof st.devBuild !== 'boolean' || typeof st.checkEnabled !== 'boolean' ||
+      typeof st.updateAvailable !== 'boolean' || typeof st.dismissed !== 'string' ||
+      (st.latest != null && (typeof st.latest.version !== 'string' || typeof st.latest.url !== 'string')) ||
+      (st.updateAvailable && !st.latest)) {
+    throw new Error('Invalid update status');
+  }
+  return st;
+}
 
 async function loadUpdateStatus(force) {
-  if (updateChecking) return;
+  if (updateChecking || updateSaving) return;
   updateChecking = true;
+  // A cached status remains usable, but only a valid response clears this failure marker.
+  updateLoadFailed = true;
   renderUpdate();
+  const controller = new AbortController();
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const timeout = setTimeout(() => controller.abort(), UPDATE_REQUEST_TIMEOUT_MS);
   try {
-    const res = await api(force ? 'POST' : 'GET', force ? '/api/updates/check' : '/api/updates');
-    if (res && res.ok) updateStatus = await res.json();
-    else if (res && force) toast(await I18n.responseError(res) || t('toast.connectionError'), true);
+    // Keep decoding free of UI side effects so a retired check cannot publish.
+    const read = async () => {
+      const res = await api(force ? 'POST' : 'GET', force ? '/api/updates/check' : '/api/updates', undefined, controller.signal);
+      if (controller.signal.aborted || !res) return null;
+      if (res.ok) return { status: await readUpdateStatus(res) };
+      if (force) return { error: await I18n.responseError(res) || t('toast.connectionError') };
+      return null;
+    };
+    const result = await Promise.race([read(), cancelled]);
+    if (controller.signal.aborted) {
+      // The API helper suppresses abort notifications. Report a manual timeout
+      // even when cached status remains usable; keep automatic timeouts quiet.
+      if (force) toast(t('toast.connectionError'), true);
+      return;
+    }
+    if (!result) return;
+    if (result.status) {
+      updateStatus = result.status;
+      updateLoadFailed = false;
+    } else toast(result.error, true);
+  } catch {
+    if (!controller.signal.aborted || force) toast(t('toast.connectionError'), true);
   } finally {
+    clearTimeout(timeout);
     updateChecking = false;
     renderUpdate();
   }
@@ -28,17 +71,55 @@ function openAbout() {
   show('about-modal');
 }
 
+// A write may have reached the server even if its response was lost or invalid.
+// Do not replay the write or treat the previous preference as authoritative.
+function invalidateUpdateStatus() {
+  updateStatus = null;
+  updateLoadFailed = true;
+}
+
 async function saveUpdateSettings(body) {
-  const res = await api('PUT', '/api/updates/settings', body);
-  if (!res) return false;
-  if (!res.ok) { toast(await I18n.responseError(res) || t('toast.connectionError'), true); return false; }
-  updateStatus = await res.json();
+  if (updateChecking || updateSaving || !updateStatus) return false;
+  updateSaving = true;
   renderUpdate();
-  return true;
+  const controller = new AbortController();
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const timeout = setTimeout(() => controller.abort(), UPDATE_REQUEST_TIMEOUT_MS);
+  try {
+    const read = async () => {
+      const res = await api('PUT', '/api/updates/settings', body, controller.signal);
+      if (controller.signal.aborted || !res) return null;
+      if (res.ok) return { status: await readUpdateStatus(res) };
+      // The settings endpoint rejects invalid versions before changing configuration.
+      return { error: await I18n.responseError(res) || t('toast.connectionError'), rejected: res.status === 400 };
+    };
+    const result = await Promise.race([read(), cancelled]);
+    if (controller.signal.aborted || !result || (result.error && !result.rejected)) {
+      invalidateUpdateStatus();
+      // The API helper already reports transport errors when returning null.
+      if (controller.signal.aborted || result?.error)
+        toast(result?.error || t('toast.connectionError'), true);
+      return false;
+    }
+    if (result.error) { toast(result.error, true); return false; }
+    updateStatus = result.status;
+    updateLoadFailed = false;
+    return true;
+  } catch {
+    invalidateUpdateStatus();
+    toast(t('toast.connectionError'), true);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    updateSaving = false;
+    renderUpdate();
+  }
 }
 
 async function setAutoUpdateCheck(on) {
-  if (await saveUpdateSettings({ checkForUpdates: on }) && on) loadUpdateStatus(false);
+  if (await saveUpdateSettings({ checkForUpdates: on }) && on) await loadUpdateStatus(false);
   else renderUpdate();   // si falló, el interruptor vuelve a como estaba
 }
 
@@ -74,24 +155,20 @@ function renderUpdate() {
 
   const box = byId('about-update');
   if (!box) return;
-  if (!st) { box.innerHTML = updateChecking ? `<p class="about-update-msg">${esc(t('update.checking'))}</p>` : ''; return; }
+  if (!st) {
+    box.dataset.state = updateChecking ? 'busy' : updateLoadFailed ? 'error' : 'idle';
+    box.innerHTML = updateChecking
+      ? `<p class="about-update-msg" role="status">${esc(t('update.checking'))}</p>`
+      : updateLoadFailed
+        ? `<p class="about-update-msg" role="status">${esc(t('toast.connectionError'))}</p>
+           <button type="button" class="btn btn-ghost btn-sm" onclick="loadUpdateStatus(true)">${esc(t('update.check'))}</button>`
+        : '';
+    return;
+  }
 
-  let state = 'idle', msg = '', extra = '', progress = null;
-  const inst = updateInstall;
-  if (inst && inst.state !== 'idle' && inst.state !== 'failed') {
-    state = 'busy';
-    if (inst.state === 'downloading') {
-      msg = t('update.install.downloading', { version: inst.version, progress: inst.progress ?? 0 });
-      progress = inst.progress ?? 0;
-    } else if (inst.state === 'verifying') msg = t('update.install.verifying');
-    else { msg = t('update.install.installing', { version: inst.version }); extra = t('update.install.wait'); }
-  }
-  else if (inst && inst.state === 'failed') {
-    state = 'error';
-    msg = t(INSTALL_ERRORS[inst.error] || 'update.install.err.launch');
-    if (inst.logPath) extra = t('update.install.log', { path: inst.logPath });
-  }
-  else if (updateChecking) { state = 'busy'; msg = t('update.checking'); }
+  const checkError = st.error ? t(st.error === 'ratelimit' ? 'update.rateLimit' : 'update.error') : '';
+  let state = 'idle', msg = '', extra = '';
+  if (updateChecking) { state = 'busy'; msg = t('update.checking'); }
   else if (st.devBuild) {
     state = 'dev'; msg = t('update.devBuild');
     if (latest) extra = t('update.latestIs', { version: latest.version });
@@ -100,22 +177,19 @@ function renderUpdate() {
     state = 'new'; msg = t('update.available', { version: latest.version });
     if (latest.publishedAt) extra = t('update.published', { date: updateDate(latest.publishedAt) });
   }
-  else if (st.error) { state = 'error'; msg = t(st.error === 'ratelimit' ? 'update.rateLimit' : 'update.error'); }
+  else if (checkError) { state = 'error'; msg = checkError; }
   else if (latest) { state = 'ok'; msg = t('update.upToDate'); }
   else if (st.checkedAt) { state = 'ok'; msg = t('update.noReleases'); }
   else if (!st.checkEnabled) { msg = t('update.off'); }
 
+  const disabled = updateChecking || updateSaving ? ' disabled' : '';
   const actions = [];
-  const installing = state === 'busy' && !!inst;
-  const offer = !installing && st.updateAvailable && latest && !st.devBuild;
-  if (offer && latest.installable)
-    actions.push(`<button type="button" class="btn btn-primary btn-sm" onclick="installUpdate()">${esc(t('update.install.btn'))}</button>`);
-  if (offer)
-    actions.push(`<a class="btn ${latest.installable ? 'btn-ghost' : 'btn-primary'} btn-sm" href="${esc(latest.url)}" target="_blank" rel="noopener">${esc(t('update.download'))}</a>`);
-  if (offer && state === 'new' && latest.version !== st.dismissed)
-    actions.push(`<button type="button" class="btn btn-ghost btn-sm" onclick="dismissUpdate()">${esc(t('update.dismiss'))}</button>`);
-  if (!installing)
-    actions.push(`<button type="button" class="btn btn-ghost btn-sm" onclick="loadUpdateStatus(true)"${updateChecking ? ' disabled' : ''}>${esc(t('update.check'))}</button>`);
+  if (state === 'new') {
+    actions.push(`<a class="btn btn-primary btn-sm" href="${esc(latest.url)}" target="_blank" rel="noopener">${esc(t('update.download'))}</a>`);
+    if (latest.version !== st.dismissed)
+      actions.push(`<button type="button" class="btn btn-ghost btn-sm" onclick="dismissUpdate()"${disabled}>${esc(t('update.dismiss'))}</button>`);
+  }
+  actions.push(`<button type="button" class="btn btn-ghost btn-sm" onclick="loadUpdateStatus(true)"${disabled}>${esc(t('update.check'))}</button>`);
 
   box.dataset.state = state;
   box.innerHTML = `
@@ -124,107 +198,23 @@ function renderUpdate() {
       <div class="about-update-text">
         <div class="about-update-msg" role="status">${esc(msg)}</div>
         ${extra ? `<div class="about-update-extra">${esc(extra)}</div>` : ''}
-        ${progress != null ? `<div class="about-update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}"><span style="width:${progress}%"></span></div>` : ''}
+        ${updateLoadFailed && !updateChecking ? `<div class="about-update-extra" role="status">${esc(t('toast.connectionError'))}</div>` : ''}
+        ${checkError && (state === 'new' || state === 'dev') ? `<div class="about-update-extra" role="status">${esc(checkError)}</div>` : ''}
       </div>
     </div>
     <div class="about-update-actions">${actions.join('')}</div>
     <label class="toggle about-update-auto" title="${esc(t('update.autoHint'))}">
-      <input type="checkbox" ${st.checkEnabled ? 'checked' : ''} onchange="setAutoUpdateCheck(this.checked)">
+      <input type="checkbox" ${st.checkEnabled ? 'checked' : ''}${disabled} onchange="setAutoUpdateCheck(this.checked)">
       <span class="toggle-track"></span>
       <span>${esc(t('update.auto'))}</span>
     </label>`;
 }
 
-// ── Actualizar desde el panel ────────────────────────────────────────────────
-// El servicio descarga el instalador, lo comprueba y lo ejecuta en silencio (UpdateInstaller).
-// El instalador para el servicio: el panel deja de responder un rato y se recarga solo cuando el
-// servicio vuelve con la versión nueva.
-let updateInstall = null;
-let updatePolling = false;
-const INSTALL_ERRORS = {
-  download: 'update.install.err.download', size: 'update.install.err.hash', hash: 'update.install.err.hash',
-  launch: 'update.install.err.launch', busy: 'update.install.err.busy', notavailable: 'update.install.err.notavailable',
-  noinstaller: 'update.install.err.noinstaller', devbuild: 'update.install.err.devbuild', timeout: 'update.install.err.timeout',
-  aborted: 'update.install.err.aborted',
-};
-const updateSleep = ms => new Promise(r => setTimeout(r, ms));
-
-async function installUpdate() {
-  const v = updateStatus?.latest?.version;
-  if (!v || updatePolling) return;
-  if (!await ask(t('update.install.confirm', { version: v }), { title: t('update.install.title'), ok: t('update.install.ok'), danger: true })) return;
-  const res = await api('POST', '/api/updates/install', { version: v });
-  if (!res) return;
-  if (!res.ok) {
-    let code = '';
-    try { code = (await res.json()).error || ''; } catch { /* sin cuerpo */ }
-    toast(t(INSTALL_ERRORS[code] || 'update.install.err.launch'), true);
-    if (code === 'notavailable') loadUpdateStatus(true);
-    return;
-  }
-  updateInstall = await res.json();
-  renderUpdate();
-  pollInstall(v);
-}
-
-// Sin api(): mientras el servicio se reinicia las peticiones fallan y no hay que avisar de cada una.
-async function updateFetch(path) {
-  try {
-    const r = await fetch(path, { credentials: 'same-origin', cache: 'no-store' });
-    if (r.status === 401) { location.reload(); return null; }
-    return r.ok ? await r.json() : null;
-  } catch { return null; }
-}
-
-async function pollInstall(target) {
-  if (updatePolling) return;
-  updatePolling = true;
-  const started = Date.now();
-  let sawDown = false, backSince = 0;
-  try {
-    while (Date.now() - started < 15 * 60 * 1000) {
-      await updateSleep(1500);
-      const st = await updateFetch('/api/updates/install');
-      if (st && st.state !== 'idle') {
-        updateInstall = st;
-        if (st.state === 'failed') return;
-      } else {
-        // El servicio está parado (st null) o ha vuelto (idle): ¿con la versión nueva?
-        if (!st) sawDown = true;
-        updateInstall = { ...(updateInstall || {}), state: 'installing', version: target };
-        const u = st && await updateFetch('/api/updates');
-        if (u && u.currentVersion === target) {
-          toast(t('update.install.done', { version: target }));
-          setTimeout(() => location.reload(), 1500);
-          return;
-        }
-        // Volvió con la versión de antes: el instalador falló o no llegó a cambiar nada.
-        if (u && sawDown) {
-          backSince ||= Date.now();
-          if (Date.now() - backSince > 60 * 1000) { updateInstall = { ...updateInstall, state: 'failed', error: 'timeout' }; return; }
-        }
-      }
-      renderUpdate();
-    }
-    updateInstall = { ...(updateInstall || {}), state: 'failed', version: target, error: 'timeout' };
-  } finally {
-    updatePolling = false;
-    renderUpdate();
-  }
-}
-
 window.addEventListener('langchange', renderUpdate);
 
 // Al entrar en el panel: versión instalada y, si está activado, comprobación (el servicio la
-// guarda 6 h, así que recargar el panel no vuelve a preguntar a GitHub). Si ya hay una
-// actualización en marcha (desde otra pestaña), se sigue.
+// guarda 6 h, así que recargar el panel no vuelve a preguntar a GitHub).
 document.addEventListener('DOMContentLoaded', async () => {
   if (!await I18n.ready) return;
   loadUpdateStatus(false);
-  const inst = await updateFetch('/api/updates/install');
-  if (inst && ['downloading', 'verifying', 'installing'].includes(inst.state)) {
-    updateInstall = inst;
-    renderUpdate();
-    pollInstall(inst.version);
-  }
 });

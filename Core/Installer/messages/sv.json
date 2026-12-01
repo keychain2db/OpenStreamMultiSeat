@@ -2,7 +2,7 @@
   "GroupService": "Service:",
   "TaskStartService": "Starta tjänsten direkt efter installationen",
   "IconComment": "OpenStreamMS kontrollpanel",
-  "StatusInstallService": "Registrera Windows-tjänsten och installera drivrutiner (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Registrera Windows-tjänsten...",
   "StatusRemoveRemoteIdd": "Ta bort föregående bildskärmsdrivrutin (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Installera arbetsstationens bildskärmsdrivrutin (RemoteIdd)...",
   "StatusStartService": "Startar tjänsten...",

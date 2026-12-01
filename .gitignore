@@ -373,7 +373,10 @@ Core/dist/
 Core/Installer/publish/
 
 # Runtime de Sunshine: credenciales, logs y estado de cada instancia
-Sunshine/config/
-Sunshine/*.bak-*
+# Locally staged, verified Apollo build payload
+/Apollo/
 
 Native/OsmsPad/pkg/
+
+# One-time administrator bootstrap credential
+setup-code.txt

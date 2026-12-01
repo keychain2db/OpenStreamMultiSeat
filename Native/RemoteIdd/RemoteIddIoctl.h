@@ -3,7 +3,7 @@
 // Terminal Services carga el driver para una sesión y avisa al proveedor con
 // IWRdsWddmIddProps::OnDriverLoad(SessionId, DriverHandle) o, en la versión 1 de la
 // interfaz, con el id de instancia del dispositivo. El proveedor le pasa la sesión al
-// driver con este IOCTL; así los objetos de SharedFrame.h llevan la sesión del puesto
+// driver con este IOCTL; así la identidad del dispositivo queda vinculada a la sesión del puesto
 // (B2) sin que el driver, que corre en la sesión 0, tenga que adivinarla.
 #pragma once
 #include <windows.h>
@@ -24,13 +24,6 @@
 static const GUID REMOTEIDD_INTERFACE_GUID =
     { 0x3f1d5a7e, 0x6c2b, 0x4e8a, { 0x9b, 0x41, 0x0d, 0x7e, 0x2c, 0x5a, 0x9f, 0x13 } };
 
-// Windows 10 (19041): el servicio de gráficos de Terminal Services (CGraphics::OnDriverLoad en
-// rdpcorets.dll) manda a cualquier IDD de sesión remota las órdenes del RdpIdd de Microsoft con
-// este IOCTL; el código de orden va en el tercer ULONG (0x400 SET_CMD_CHANNEL_NAME, 0x401
-// SET_MONITOR_LAYOUT, 0x402 FRAME_MARKER, ... 0x406). Windows 11 ya no lo usa.
-#define IOCTL_RDPIDD_COMMAND        0x80000040
-#define RDPIDD_OPCODE_FRAME_MARKER  0x402
-
 #define IOCTL_REMOTEIDD_SET_SESSION \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
@@ -47,3 +40,20 @@ typedef struct _REMOTEIDD_SET_SESSION
 } REMOTEIDD_SET_SESSION;
 
 #define REMOTEIDD_SET_SESSION_V1_SIZE (2 * sizeof(ULONG))
+
+// Experimental admission; query status v5 (24 bytes), grant v2 (64 bytes).
+// Only authenticated LocalSystem requests, not the
+// protocol provider's ordinary display-mode request, may use these operations.
+#define IOCTL_REMOTEIDD_QUERY_CAPTURE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_REMOTEIDD_ADMIT_CAPTURE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+// Revoke requires the exact current 64-byte CaptureAdmission as input.
+#define IOCTL_REMOTEIDD_REVOKE_CAPTURE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x904, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+#define IOCTL_REMOTEIDD_QUERY_MONITOR_TARGET \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x905, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_REMOTEIDD_REPLACE_CHANNEL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x906, METHOD_BUFFERED, FILE_WRITE_ACCESS)

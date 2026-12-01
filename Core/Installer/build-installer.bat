@@ -26,12 +26,17 @@ if defined APP_VERSION if defined GITHUB_ACTIONS if /I not "%GITHUB_REF_TYPE%"==
 :: ── Limpiar salida anterior ──────────────────────────────────────────────────
 echo [1/3] Limpiando publicacion anterior...
 if exist "%PUBLISH_DIR%" rmdir /s /q "%PUBLISH_DIR%"
+if exist "%PUBLISH_DIR%" (
+    echo ERROR: could not clear previous publish directory.
+    exit /b 1
+)
 if exist "%DIST_DIR%"    mkdir "%DIST_DIR%" 2>nul
 
 :: ── dotnet publish ───────────────────────────────────────────────────────────
 echo [2/3] Publicando con dotnet...
 dotnet publish "%PROJECT%" ^
   --configuration Release ^
+  -p:RestoreLockedMode=true ^
   --runtime win-x64 ^
   --self-contained true ^
   -p:PublishSingleFile=false ^
@@ -52,7 +57,7 @@ if errorlevel 1 (
 )
 
 :: Instaladores firmados de ViGEmBus y HidHide (version y SHA-256 fijados): --install
-:: los ejecuta en silencio si faltan, sin depender de tener internet al instalar.
+:: se instalan explicitamente desde el panel, sin descargar durante la instalacion.
 echo [2c/3] Descargando drivers (ViGEmBus, HidHide)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0download-drivers.ps1" -OutDir "%PUBLISH_DIR%\drivers"
 if errorlevel 1 (
@@ -60,37 +65,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: ── Compilar instalador ──────────────────────────────────────────────────────
-:: Driver de pantalla de los puestos (RemoteIdd): compilado, probado y firmado aquí, con un
-:: certificado de prueba de un solo uso (ver package-remoteidd.ps1). Va siempre en el
-:: instalador; instalarlo es una tarea que se puede desmarcar.
-echo [2d/3] Compilando y firmando RemoteIdd...
-set RIDD_NOPERF=1
-call "%~dp0..\..\Native\RemoteIdd\build.cmd"
-if errorlevel 1 (
-    echo ERROR: no se pudo compilar Native\RemoteIdd.
+:: Experimental driver packages are built separately for qualification only.
+:: Never stage test certificates, drivers or privileged rollback scripts in the installer.
+if exist "%PUBLISH_DIR%\remoteidd-pkg" (
+    echo ERROR: experimental RemoteIdd package in normal publish directory.
     exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package-remoteidd.ps1" -Bin "%~dp0..\..\Native\RemoteIdd\bin" -OutDir "%PUBLISH_DIR%\remoteidd-pkg"
-if errorlevel 1 (
-    echo ERROR: no se pudo preparar el paquete de RemoteIdd.
+if exist "%PUBLISH_DIR%\osmspad-pkg" (
+    echo ERROR: experimental OsmsPad package in normal publish directory.
     exit /b 1
 )
 
-:: Driver de mandos (OsmsPad): igual que RemoteIdd, compilado, probado y firmado aquí con un
-:: certificado de un solo uso. Usa el WDK NuGet que acaba de descargar RemoteIdd.
-echo [2e/3] Compilando y firmando OsmsPad...
-call "%~dp0..\..\Native\OsmsPad\build.cmd"
+echo [2e/3] Verifying the package, Apollo provenance and web asset inventories...
+node "%~dp0..\..\tests\verify-package.cjs" "%PUBLISH_DIR%"
 if errorlevel 1 (
-    echo ERROR: no se pudo compilar Native\OsmsPad.
+    echo ERROR: Installer package verification failed.
     exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\..\Native\OsmsPad\package.ps1" -Bin "%~dp0..\..\Native\OsmsPad\bin" -OutDir "%PUBLISH_DIR%\osmspad-pkg"
-if errorlevel 1 (
-    echo ERROR: no se pudo preparar el paquete de OsmsPad.
-    exit /b 1
-)
-
 echo [2f/3] Recording the installer payload inventory...
 node "%~dp0..\..\tests\installer-file-inventory.cjs" "%PUBLISH_DIR%"
 if errorlevel 1 (
@@ -99,7 +90,7 @@ if errorlevel 1 (
 )
 
 echo [2d/3] Building the self-contained installer recovery helper...
-dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release --output "%~dp0Recovery\bin\installer"
+dotnet publish "%~dp0Recovery\OpenStreamMS.Recovery.csproj" --configuration Release -p:RestoreLockedMode=true --output "%~dp0Recovery\bin\installer"
 if errorlevel 1 (
     echo ERROR: Installer recovery helper build failed.
     exit /b 1

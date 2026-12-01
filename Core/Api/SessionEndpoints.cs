@@ -74,16 +74,9 @@ public record CreateSessionRequest(
     /// <summary>Solo con Isolated: borrar el perfil del usuario dedicado al detener la sesión (cada arranque parte de cero).</summary>
     bool IsolatedEphemeral = false,
     /// <summary>
-    /// Protocolos que sirve Sunshine: Moonlight, WebRtc o Both (defecto). WebRtc requiere la build
-    /// de sunshine-webrtc. Los puertos de un protocolo apagado no se abren en el firewall.
+    /// Apollo admite Moonlight/Artemis. Otros valores se rechazan.
     /// </summary>
-    StreamProtocol StreamProtocol = StreamProtocol.Both,
-    /// <summary>Puerto TCP para las TVs Moonlight WebRTC. 0 = el primero libre desde 8000.</summary>
-    int WebRtcPort = 0,
-    /// <summary>Primer puerto UDP de media WebRTC. 0 = el primer bloque libre desde 40000.</summary>
-    int WebRtcMediaPortMin = 0,
-    /// <summary>Último puerto UDP de media WebRTC. 0 = automático.</summary>
-    int WebRtcMediaPortMax = 0,
+    StreamProtocol StreamProtocol = StreamProtocol.Moonlight,
     /// <summary>
     /// Sesión local: Sunshine en el escritorio físico de este PC con el usuario que lo tenga abierto,
     /// sin sesión RDP. Usuario, contraseña, resolución RDP, perfil y aislamiento se ignoran.
@@ -153,12 +146,6 @@ public record UpdateSessionConfigRequest(
     bool IsolatedEphemeral = false,
     /// <summary>Protocolos que sirve Sunshine. Null = mantener el actual.</summary>
     StreamProtocol? StreamProtocol = null,
-    /// <summary>Puerto TCP para las TVs Moonlight WebRTC. 0 = mantener el actual.</summary>
-    int WebRtcPort = 0,
-    /// <summary>Primer puerto UDP de media WebRTC. 0 = mantener el actual.</summary>
-    int WebRtcMediaPortMin = 0,
-    /// <summary>Último puerto UDP de media WebRTC. 0 = mantener el actual.</summary>
-    int WebRtcMediaPortMax = 0,
     /// <summary>Escala de la pantalla de la sesión RDP en % (100-300).</summary>
     int RdpDisplayScale = 100,
     /// <summary>Ritmo de composición de la sesión RDP: Smooth o Efficient.</summary>
@@ -182,8 +169,11 @@ public record UpdateSessionConfigRequest(
 
 /// <summary>Cuerpo para cambiar los protocolos de streaming de una sesión.</summary>
 public record SetStreamProtocolRequest(
-    /// <summary>Moonlight, WebRtc o Both.</summary>
-    StreamProtocol Protocol
+    /// <summary>Requested protocol; WebRtc and Both remain unavailable at runtime.</summary>
+    StreamProtocol Protocol,
+    int? WebRtcPort = null,
+    int? WebRtcMediaPortMin = null,
+    int? WebRtcMediaPortMax = null
 );
 
 /// <summary>Cuerpo para activar o desactivar el auto-arranque de una sesión.</summary>
@@ -220,16 +210,8 @@ public record SessionResponse(
     int          SunshineStreamPort,
     /// <summary>Puerto HTTPS del panel (lectura, derivado). No se expone externamente.</summary>
     int          SunshineWebPort,
-    /// <summary>Protocolos que sirve Sunshine (Moonlight, WebRtc, Both).</summary>
+    /// <summary>Protocolo configurado; los valores heredados no compatibles no se ejecutan.</summary>
     StreamProtocol StreamProtocol,
-    /// <summary>Puerto TCP de señalización para TVs Moonlight WebRTC.</summary>
-    int          WebRtcPort,
-    /// <summary>Primer puerto UDP de media WebRTC.</summary>
-    int          WebRtcMediaPortMin,
-    /// <summary>Último puerto UDP de media WebRTC.</summary>
-    int          WebRtcMediaPortMax,
-    /// <summary>Si el sunshine.exe configurado es la build de sunshine-webrtc (entiende el protocolo WebRtc).</summary>
-    bool         SunshineSupportsWebRtc,
     /// <summary>Nombre publicado por Sunshine. Null si usa el nombre de la sesión.</summary>
     string?      SunshineName,
     /// <summary>Método de captura configurado (ddx/wgc/nvfbc). Null = auto-detección.</summary>
@@ -242,7 +224,7 @@ public record SessionResponse(
     string?      OriginWebUiAllowed,
     /// <summary>Usuario del panel web de Sunshine (para login en https://127.0.0.1:&lt;web&gt;).</summary>
     string       SunshineAuthUser,
-    /// <summary>Contraseña en claro del panel web de Sunshine.</summary>
+    /// <summary>Campo de respuesta reservado; siempre vacío. La contraseña solo se acepta como entrada.</summary>
     string       SunshineAuthPass,
     /// <summary>Si true, las credenciales del panel se rotan automÃ¡ticamente.</summary>
     bool         RotateSunshineCredentials,
@@ -263,8 +245,6 @@ public record SessionResponse(
     string?      StartPhase,
     /// <summary>Clientes transmitiendo por Moonlight ahora; null si no se sabe.</summary>
     int?         ClientsMoonlight,
-    /// <summary>TVs transmitiendo por WebRTC ahora; null si no se sabe.</summary>
-    int?         ClientsWebRtc,
     /// <summary>Solo sesiones aisladas: nombre del usuario de Windows dedicado (osms-...).</summary>
     string?      IsolatedUser,
     /// <summary>
@@ -291,7 +271,12 @@ public record SessionResponse(
     /// <summary>Mando que emula Sunshine: "auto", "x360" o "ds4".</summary>
     string       GamepadType = "auto",
     /// <summary>Se puede apagar y reiniciar el PC desde la sesión (HUD y apps de Moonlight).</summary>
-    bool         AllowPower = false
+    bool         AllowPower = false,
+    // Read-only preservation of original WebRTC settings; not an availability claim.
+    int          WebRtcPort = 0,
+    int          WebRtcMediaPortMin = 0,
+    int          WebRtcMediaPortMax = 0,
+    bool         SunshineSupportsWebRtc = false
 );
 
 /// <summary>Usuario dedicado o perfil osms-* que ya no usa ninguna sesión.</summary>
@@ -358,7 +343,7 @@ public record PairRequest(
 );
 
 /// <summary>Solicitud de emparejamiento pendiente en Sunshine (Moonlight esperando PIN).</summary>
-/// <param name="Kind"><c>moonlight</c> o <c>webrtc</c> (TV Moonlight WebRTC); null en Sunshine que no lo dice.</param>
+/// <param name="Kind">Tipo de cliente indicado por Apollo, si está disponible.</param>
 public record PendingPairing(string Id, string? Name, string? Address, string? Kind = null);
 
 /// <summary>Solicitud de emparejamiento pendiente en una sesión (aviso del icono de bandeja).</summary>
@@ -408,9 +393,8 @@ public static class SessionEndpoints
              .WithName("SuggestSessionPorts")
              .WithSummary("Sugerir puertos libres")
              .WithDescription("""
-                Devuelve el primer puerto base Moonlight (pasos de 100 desde 47989), puerto WebRTC
-                (desde 8000) y rango UDP de media WebRTC (bloques de 20 desde 40000) que no chocan
-                con ninguna sesión existente. La UI los usa para rellenar el formulario de nueva sesión.
+                Devuelve un puerto base Moonlight libre (pasos de 100 desde 47989).
+                Si se agota el rango, devuelve un error; nunca un puerto ocupado.
                 """);
 
         // GET /api/sessions/isolated-users  (antes que /{id:guid})
@@ -508,6 +492,12 @@ public static class SessionEndpoints
                 Operación asíncrona: responde 202 y la sesión pasa primero a 'Stopping' y luego a 'Starting'.
                 """);
 
+        // Explicit qualification-only streaming recovery; never logs off Windows.
+        group.MapPost("/{id:guid}/capture/retry", RetryLabCapture)
+             .WithName("RetryLabCapture")
+             .WithSummary("Retry capture in the retained qualification desktop")
+             .WithDescription("Requires a failed RemoteIdd qualification session with its retained admission and original live logon. A terminal admission requires an independently available fresh device. Does not restart Windows, recreate PnP devices or reset automatic recovery limits.");
+
         // PATCH /api/sessions/{id}/enabled
         group.MapPatch("/{id:guid}/enabled", SetEnabled)
              .WithName("SetSessionEnabled")
@@ -543,14 +533,12 @@ public static class SessionEndpoints
         // PUT /api/sessions/{id}/protocol
         group.MapPut("/{id:guid}/protocol", SetStreamProtocol)
              .WithName("SetSessionStreamProtocol")
-             .WithSummary("Elegir protocolo de streaming (Moonlight, WebRTC o ambos)")
+             .WithSummary("Guardar el protocolo y las reservas de una sesión detenida")
              .WithDescription("""
-                Cambia los protocolos que sirve el Sunshine de la sesión: Moonlight, WebRtc o Both.
-                Funciona en caliente: escribe stream_protocol en sunshine.conf, abre o cierra los
-                puertos correspondientes en el firewall y, si la sesión está activa, relanza solo
-                Sunshine (la sesión RDP se mantiene). El mismo ajuste existe como interruptor en la
-                pestaña Red del panel de Sunshine; OpenStreamMS adopta el cambio al relanzar Sunshine.
-                Requiere la build de sunshine-webrtc para WebRtc/Both.
+                Apollo es el backend GameStream. Se pueden guardar reservas WebRTC válidas para
+                una sesión detenida. El transporte sigue pendiente de portabilidad a Apollo:
+                WebRtc y Both no pueden arrancar, ni se abren puertos al guardar. Moonlight y
+                Artemis requieren calificación en Windows.
                 """);
 
         // GET /api/sessions/{id}/logs?lines=200
@@ -601,28 +589,22 @@ public static class SessionEndpoints
 
     // ── handlers ─────────────────────────────────────────────────────────────
 
-    static Ok<IEnumerable<SessionResponse>> GetAll(StreamSessionService svc, HttpContext ctx)
+    static Ok<IEnumerable<SessionResponse>> GetAll(StreamSessionService svc) =>
+        TypedResults.Ok(svc.GetAll().Select(ToResponse));
+
+    static Results<Ok<SuggestedPortsResponse>, BadRequest<string>> SuggestPorts(StreamSessionService svc)
     {
-        var all = svc.GetAll().Select(ToResponse);
-        // El icono de bandeja entra sin contraseña (ver Program.cs): recibe la lista para su
-        // menú, pero no las credenciales del panel de Sunshine de cada sesión.
-        if (ctx.Items.ContainsKey(TrayRequestItem))
-            all = all.Select(r => r with { SunshineAuthUser = "", SunshineAuthPass = "" });
-        return TypedResults.Ok(all);
+        try { return TypedResults.Ok(svc.SuggestPorts()); }
+        catch (InvalidOperationException ex) { return TypedResults.BadRequest(ex.Message); }
     }
-
-    /// <summary>Marca en <c>HttpContext.Items</c> de las peticiones del icono de bandeja admitidas sin autenticar.</summary>
-    internal const string TrayRequestItem = "osms.tray";
-
-    static Ok<SuggestedPortsResponse> SuggestPorts(StreamSessionService svc) =>
-        TypedResults.Ok(svc.SuggestPorts());
 
     static Results<Ok<SessionResponse>, NotFound, BadRequest<string>> SetStreamProtocol(
         Guid id, SetStreamProtocolRequest req, StreamSessionService svc)
     {
         try
         {
-            return TypedResults.Ok(ToResponse(svc.SetStreamProtocol(id, req.Protocol)));
+            return TypedResults.Ok(ToResponse(svc.SetStreamProtocol(id, req.Protocol, req.WebRtcPort,
+                req.WebRtcMediaPortMin, req.WebRtcMediaPortMax)));
         }
         catch (KeyNotFoundException)
         {
@@ -661,9 +643,6 @@ public static class SessionEndpoints
                                  req.RotateSunshineCredentials,
                                  req.Isolated, req.IsolatedEphemeral,
                                  streamProtocol: req.StreamProtocol,
-                                 webRtcPort: req.WebRtcPort,
-                                 webRtcMediaPortMin: req.WebRtcMediaPortMin,
-                                 webRtcMediaPortMax: req.WebRtcMediaPortMax,
                                  local: req.Local,
                                  reuseIsolatedUser: req.ReuseIsolatedUser,
                                  rdpDisplayScale: req.RdpDisplayScale,
@@ -778,6 +757,22 @@ public static class SessionEndpoints
         return TypedResults.Accepted($"/api/sessions/{id}", ToResponse(session));
     }
 
+    static Results<Accepted<SessionResponse>, NotFound, BadRequest<string>> RetryLabCapture(
+        Guid id, StreamSessionService svc)
+    {
+        var session = svc.Get(id);
+        if (session is null) return TypedResults.NotFound();
+        try
+        {
+            svc.RetryLabCapture(id);
+            return TypedResults.Accepted($"/api/sessions/{id}", ToResponse(session));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return TypedResults.BadRequest(ex.Message);
+        }
+    }
+
     static Results<Ok<SessionResponse>, NotFound> SetGamepads(
         Guid id, SetGamepadsRequest req, StreamSessionService svc)
     {
@@ -829,9 +824,6 @@ public static class SessionEndpoints
                                            req.RotateSunshineCredentials,
                                            req.Isolated, req.IsolatedEphemeral,
                                            streamProtocol: req.StreamProtocol,
-                                           webRtcPort: req.WebRtcPort,
-                                           webRtcMediaPortMin: req.WebRtcMediaPortMin,
-                                           webRtcMediaPortMax: req.WebRtcMediaPortMax,
                                            rdpDisplayScale: req.RdpDisplayScale,
                                            rdpComposition: req.RdpComposition,
                                            restartIfActive: req.RestartIfActive,
@@ -883,52 +875,11 @@ public static class SessionEndpoints
         return new SunshineError("credentials_rotated");
     }
 
-    /// <summary>
-    /// Solicitudes pendientes de un <c>GET /api/pin</c> de Sunshine 2026.9+; null si la versión
-    /// no lo tiene. RawIds guarda cada id con su tipo JSON original (número o texto según versión).
-    /// </summary>
-    static (Dictionary<string, System.Text.Json.JsonElement> RawIds, List<PendingPairing> Pending)?
-        ParsePendingPairings(int status, System.Text.Json.JsonElement? body)
-    {
-        if (status is < 200 or >= 300 || body?.TryGetProperty("pairings", out var arr) != true ||
-            arr.ValueKind != System.Text.Json.JsonValueKind.Array)
-            return null;
-        var rawIds  = new Dictionary<string, System.Text.Json.JsonElement>();
-        var pending = arr.EnumerateArray()
-            .Where(p => p.TryGetProperty("id", out var i) && rawIds.TryAdd(i.ToString(), i.Clone()))
-            .Select(p => new PendingPairing(
-                p.GetProperty("id").ToString(),
-                p.TryGetProperty("name", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.String ? n.GetString() : null,
-                p.TryGetProperty("address", out var a) && a.ValueKind == System.Text.Json.JsonValueKind.String ? a.GetString() : null,
-                p.TryGetProperty("kind", out var k) && k.ValueKind == System.Text.Json.JsonValueKind.String ? k.GetString() : null))
-            .ToList();
-        return (rawIds, pending);
-    }
-
-    /// <summary>
-    /// Sondeo de solo lectura: una sesión que falle (Sunshine en pausa por un puesto, sin
-    /// credenciales aún, reiniciándose) se omite sin tocar sus credenciales.
-    /// </summary>
-    static async Task<IResult> PendingPairings(StreamSessionService svc, SunshineProxy proxy)
-    {
-        var running = svc.GetAll().Where(s => s.State == SessionState.Running).ToList();
-        var lists = await Task.WhenAll(running.Select(async s =>
-        {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                var (status, body) = await proxy.SendJsonAsync(s, HttpMethod.Get, "/api/pin", ct: cts.Token);
-                return ParsePendingPairings(status, body)?.Pending
-                    .Select(p => new SessionPendingPairing(s.Id, s.Name, p.Id, p.Name, p.Address, p.Kind))
-                    .ToList() ?? [];
-            }
-            catch { return new List<SessionPendingPairing>(); }
-        }));
-        return Results.Ok(lists.SelectMany(l => l));
-    }
+    // Apollo exposes manual PIN submission, not a pending-pairing enumeration API.
+    static IResult PendingPairings() => Results.Ok(Array.Empty<SessionPendingPairing>());
 
     static async Task<IResult> PairClient(
-        Guid id, PairRequest req, StreamSessionService svc, SunshineProxy proxy)
+        Guid id, PairRequest req, StreamSessionService svc, SunshineProxy proxy, CancellationToken ct)
     {
         var session = svc.Get(id);
         if (session is null) return Results.NotFound();
@@ -937,44 +888,12 @@ public static class SessionEndpoints
         if (string.IsNullOrWhiteSpace(req.Pin) || req.Pin.Length < 4)
             return Results.Json(new SunshineError("invalid_pin"), statusCode: 400);
 
-        // Sin nombre escrito se usa el que manda el dispositivo (una TV WebRTC se presenta con
-        // el suyo); "Moonlight" solo si tampoco lo hay.
+        // Use the supplied client name, or Moonlight when absent.
         var name = string.IsNullOrWhiteSpace(req.Name) ? "Moonlight" : req.Name;
 
-        // Sunshine 2026.9+: el PIN va dirigido a una solicitud pendiente concreta
-        // (GET /api/pin → {pairings:[{id,name,address}]}) y POST exige pairing_id; sin él
-        // responde 400. Las versiones anteriores no tienen GET /api/pin → flujo antiguo.
-        var (listStatus, listBody) = await proxy.SendJsonAsync(session, HttpMethod.Get, "/api/pin");
-        if (HandleAuthFailure(listStatus, session, svc) is { } rotatedList)
-            return Results.Json(rotatedList, statusCode: 409);
+        var payload = new { pin = req.Pin, name };
 
-        object payload;
-        if (ParsePendingPairings(listStatus, listBody) is ({ } rawIds, { } pending))
-        {
-            string? pairingId = req.PairingId;
-            if (pairingId is not null && pending.All(p => p.Id != pairingId))
-                pairingId = null; // caducó o ya se completó: se vuelve a elegir
-
-            if (pairingId is null)
-            {
-                if (pending.Count == 0)
-                    return Results.Json(new SunshineError("no_pending_pairing"), statusCode: 400);
-                if (pending.Count > 1)
-                    return Results.Json(new SunshineError("multiple_pending", Pairings: pending), statusCode: 409);
-                pairingId = pending[0].Id;
-            }
-            if (string.IsNullOrWhiteSpace(req.Name) &&
-                pending.First(p => p.Id == pairingId).Name is { Length: > 0 } deviceName)
-                name = deviceName;
-
-            payload = new { pairing_id = rawIds[pairingId], pin = req.Pin, name };
-        }
-        else
-        {
-            payload = new { pin = req.Pin, name };
-        }
-
-        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Post, "/api/pin", payload);
+        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Post, "/api/pin", payload, ct);
 
         if (HandleAuthFailure(status, session, svc) is { } rotated)
             return Results.Json(rotated, statusCode: 409);
@@ -1007,14 +926,14 @@ public static class SessionEndpoints
          string.Equals(e.GetString(), "true", StringComparison.OrdinalIgnoreCase));
 
     static async Task<IResult> ListClients(
-        Guid id, StreamSessionService svc, SunshineProxy proxy)
+        Guid id, StreamSessionService svc, SunshineProxy proxy, CancellationToken ct)
     {
         var session = svc.Get(id);
         if (session is null) return Results.NotFound();
         if (session.State != SessionState.Running)
             return Results.Json(new SunshineError("session_not_running"), statusCode: 400);
 
-        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Get, "/api/clients/list");
+        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Get, "/api/clients/list", ct: ct);
 
         if (HandleAuthFailure(status, session, svc) is { } rotated)
             return Results.Json(rotated, statusCode: 409);
@@ -1027,6 +946,8 @@ public static class SessionEndpoints
         {
             foreach (var item in list.EnumerateArray())
             {
+                if (item.ValueKind != System.Text.Json.JsonValueKind.Object)
+                    return Results.Json(new SunshineError("proxy_error", "Malformed Apollo client list"), statusCode: 502);
                 var uuid = item.TryGetProperty("uuid", out var u) && u.ValueKind == System.Text.Json.JsonValueKind.String ? u.GetString() ?? "" : "";
                 var name = item.TryGetProperty("name", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.String ? n.GetString() ?? "" : "";
                 if (!string.IsNullOrEmpty(uuid))
@@ -1037,20 +958,21 @@ public static class SessionEndpoints
     }
 
     static async Task<IResult> UnpairClient(
-        Guid id, string uuid, StreamSessionService svc, SunshineProxy proxy)
+        Guid id, string uuid, StreamSessionService svc, SunshineProxy proxy, CancellationToken ct)
     {
         var session = svc.Get(id);
         if (session is null) return Results.NotFound();
         if (session.State != SessionState.Running)
             return Results.Json(new SunshineError("session_not_running"), statusCode: 400);
 
-        var (status, _) = await proxy.SendJsonAsync(session, HttpMethod.Post,
-                                                    "/api/clients/unpair", new { uuid });
+        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Post,
+                                                    "/api/clients/unpair", new { uuid }, ct);
 
         if (HandleAuthFailure(status, session, svc) is { } rotated)
             return Results.Json(rotated, statusCode: 409);
 
-        if (status is >= 200 and < 300)
+        if (status is >= 200 and < 300 &&
+            body?.TryGetProperty("status", out var ok) == true && IsTrue(ok))
         {
             svc.ScheduleSunshineStateMirror(id);
             return Results.NoContent();
@@ -1059,20 +981,21 @@ public static class SessionEndpoints
     }
 
     static async Task<IResult> UnpairAllClients(
-        Guid id, StreamSessionService svc, SunshineProxy proxy)
+        Guid id, StreamSessionService svc, SunshineProxy proxy, CancellationToken ct)
     {
         var session = svc.Get(id);
         if (session is null) return Results.NotFound();
         if (session.State != SessionState.Running)
             return Results.Json(new SunshineError("session_not_running"), statusCode: 400);
 
-        var (status, _) = await proxy.SendJsonAsync(session, HttpMethod.Post,
-                                                    "/api/clients/unpair-all");
+        var (status, body) = await proxy.SendJsonAsync(session, HttpMethod.Post,
+                                                    "/api/clients/unpair-all", ct: ct);
 
         if (HandleAuthFailure(status, session, svc) is { } rotated)
             return Results.Json(rotated, statusCode: 409);
 
-        if (status is >= 200 and < 300)
+        if (status is >= 200 and < 300 &&
+            body?.TryGetProperty("status", out var ok) == true && IsTrue(ok))
         {
             svc.ScheduleSunshineStateMirror(id);
             return Results.NoContent();
@@ -1087,15 +1010,14 @@ public static class SessionEndpoints
         s.RdpBackground, s.VddEnabled, s.RdpWidth, s.RdpHeight,
         s.RdpFrameRate, s.RdpColorDepth,
         s.Enabled, s.UseStreamProfile, s.SunshineStreamPort, s.SunshineWebPort,
-        s.StreamProtocol, s.WebRtcPort, s.WebRtcMediaPortMin, s.WebRtcMediaPortMax,
-        StreamSessionService.SupportsWebRtc(s),
+        s.StreamProtocol,
         s.SunshineName, s.Capture, s.Encoder, s.OutputName, s.OriginWebUiAllowed,
-        s.SunshineAuthUser, s.SunshineAuthPass, s.RotateSunshineCredentials,
+        s.SunshineAuthUser, "", s.RotateSunshineCredentials,
         s.Isolated, s.IsolatedEphemeral, s.Local,
         s.State, s.RdpSessionId, s.SunshinePid,
         s.CreatedAt, s.StartedAt, s.StoppedAt, s.ErrorMessage,
         s.State == SessionState.Starting ? s.StartPhase : null,
-        s.ClientsMoonlight, s.ClientsWebRtc,
+        s.ClientsMoonlight,
         s.Isolated ? s.GetIsolatedUser() : null,
         StreamSessionService.SteamLoginState(s),
         s.RdpDisplayScale, s.RdpComposition,
@@ -1105,5 +1027,6 @@ public static class SessionEndpoints
         OpenStreamMS.Services.Gamepad.GamepadSessionIsolation.SessionJailSupported,
         s.Composite, s.CompositeInput, s.CompositeOf,
         StreamSession.NormalizeGamepadType(s.GamepadType) ?? "auto",
-        s.AllowPower);
+        s.AllowPower, s.WebRtcPort, s.WebRtcMediaPortMin, s.WebRtcMediaPortMax,
+        SunshineSupportsWebRtc: false);
 }

@@ -2,6 +2,7 @@ using Microsoft.Win32;
 using OpenStreamMS.Core.Helpers;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 namespace OpenStreamMS.Services.Gamepad;
 
@@ -33,7 +34,8 @@ internal static class SteamXboxFilter
         "{05f5cfe2-4733-4950-a6bb-07aad01a3a84}",   // XboxComposite (Xbox One / GIP)
     ];
     private const string ClassRoot = @"SYSTEM\CurrentControlSet\Control\Class\";
-    private const string SavedKey = @"SOFTWARE\OpenStreamMS\SteamXboxFilter";
+    private const string LegacyKey = @"SOFTWARE\OpenStreamMS\SteamXboxFilter";
+    private static string Journal(string cls) => "L$OpenStreamMS_SteamFilterRollback_" + cls;
 
     private static readonly object _lock = new();
     private static readonly HashSet<string> _owners = new(StringComparer.OrdinalIgnoreCase);
@@ -75,65 +77,86 @@ internal static class SteamXboxFilter
             if (_owners.Count == 0) Restore();
     }
 
+    internal static string[] DecodeOriginal(string value)
+    {
+        var previous = JsonSerializer.Deserialize<string[]>(value);
+        if (previous is null || previous.Length == 0 || previous.Length > 64 ||
+            previous.Any(f => string.IsNullOrWhiteSpace(f) || f.Length > 256 || f.Any(char.IsControl)) ||
+            !previous.Contains(FilterName, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Invalid Steam filter rollback record.");
+        return previous;
+    }
+
+    private static string[] ReadFilters(RegistryKey key) => key.GetValue("LowerFilters") switch
+    {
+        null => [],
+        string[] values => values,
+        _ => throw new InvalidOperationException("Unexpected LowerFilters value type.")
+    };
+
+    private static string[] WithoutSteam(string[] values) =>
+        values.Where(f => !f.Equals(FilterName, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    internal static bool HasPendingRollback() => Classes.Any(cls => LsaPrivateData.Read(Journal(cls)) is not null);
+
+    private static bool Same(string[] a, string[] b) => a.SequenceEqual(b, StringComparer.OrdinalIgnoreCase);
+
+    private static void WriteFilters(RegistryKey key, string[] filters)
+    {
+        if (filters.Length == 0) key.DeleteValue("LowerFilters", throwOnMissingValue: false);
+        else key.SetValue("LowerFilters", filters, RegistryValueKind.MultiString);
+        key.Flush();
+    }
+
     private static void Remove()
     {
         try
         {
-            using var saved = Registry.LocalMachine.CreateSubKey(SavedKey, writable: true);
-            var removed = new List<string>();
+            using var legacy = Registry.LocalMachine.OpenSubKey(LegacyKey);
+            if (legacy is not null && legacy.ValueCount != 0)
+                throw new InvalidOperationException("Review the legacy Steam filter journal before changing device classes.");
             foreach (var cls in Classes)
             {
                 using var key = Registry.LocalMachine.OpenSubKey(ClassRoot + cls, writable: true);
-                if (key?.GetValue("LowerFilters") is not string[] current ||
-                    !current.Contains(FilterName, StringComparer.OrdinalIgnoreCase)) continue;
-                // Si ya estaba guardado (el servicio se cayó con el filtro quitado, o Steam lo volvió
-                // a poner) se conserva lo de la primera vez.
-                if (saved.GetValue(cls) is null) saved.SetValue(cls, current, RegistryValueKind.MultiString);
-                var rest = current.Where(f => !f.Equals(FilterName, StringComparison.OrdinalIgnoreCase)).ToArray();
-                if (rest.Length == 0) key.DeleteValue("LowerFilters", throwOnMissingValue: false);
-                else key.SetValue("LowerFilters", rest, RegistryValueKind.MultiString);
-                removed.Add(cls);
+                if (key is null) continue;
+                var current = ReadFilters(key);
+                if (!current.Contains(FilterName, StringComparer.OrdinalIgnoreCase)) continue;
+                var saved = LsaPrivateData.Read(Journal(cls));
+                if (saved is null)
+                {
+                    var record = JsonSerializer.Serialize(current);
+                    _ = DecodeOriginal(record);
+                    LsaPrivateData.Write(Journal(cls), record);
+                }
+                else if (!Same(current, DecodeOriginal(saved)))
+                    throw new InvalidOperationException("The controller class filters changed outside OpenStreamMS; review required.");
+                WriteFilters(key, WithoutSteam(current));
             }
-            if (removed.Count > 0)
-                Logger.Log($"[Gamepad] Filtro {FilterName} de Steam quitado de {removed.Count} clase(s) de mandos mientras haya mandos aislados " +
-                           "en otras sesiones: los mandos que se conecten ahora no se publican a todas las sesiones por \\Device\\nvagipmanControl.");
         }
         catch (Exception ex)
         {
-            Logger.Warning($"[Gamepad] No se pudo quitar el filtro {FilterName} de Steam: {ex.Message}. " +
-                           "El Steam de otras sesiones (la consola incluida) puede seguir leyendo los mandos aislados.");
+            Logger.Warning($"[Gamepad] Steam filter isolation incomplete: {ex.Message}. Other sessions may still read controllers.");
         }
     }
 
     private static void Restore()
     {
-        try
+        foreach (var cls in Classes)
         {
-            using var saved = Registry.LocalMachine.OpenSubKey(SavedKey, writable: true);
-            if (saved is null) return;
-            int restored = 0;
-            foreach (var cls in saved.GetValueNames())
+            try
             {
-                if (saved.GetValue(cls) is string[] previous)
-                {
-                    using var key = Registry.LocalMachine.OpenSubKey(ClassRoot + cls, writable: true);
-                    if (key is not null)
-                    {
-                        // Lo de antes, más lo que haya añadido otro instalador mientras tanto.
-                        var current = key.GetValue("LowerFilters") as string[] ?? [];
-                        var merged = previous.Concat(current.Where(f => !previous.Contains(f, StringComparer.OrdinalIgnoreCase))).ToArray();
-                        key.SetValue("LowerFilters", merged, RegistryValueKind.MultiString);
-                        restored++;
-                    }
-                }
-                saved.DeleteValue(cls, throwOnMissingValue: false);
+                var record = LsaPrivateData.Read(Journal(cls));
+                if (record is null) continue;
+                var previous = DecodeOriginal(record);
+                using var key = Registry.LocalMachine.OpenSubKey(ClassRoot + cls, writable: true)
+                    ?? throw new InvalidOperationException("Recorded controller class is unavailable.");
+                var current = ReadFilters(key);
+                if (Same(current, WithoutSteam(previous))) WriteFilters(key, previous);
+                else if (!Same(current, previous))
+                    throw new InvalidOperationException("Controller class filters changed outside OpenStreamMS; retaining rollback evidence.");
+                LsaPrivateData.Delete(Journal(cls));
             }
-            if (restored > 0)
-                Logger.Log($"[Gamepad] Filtro {FilterName} de Steam restaurado en {restored} clase(s) de mandos (no quedan mandos aislados en otras sesiones).");
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning($"[Gamepad] No se pudo restaurar el filtro {FilterName} de Steam: {ex.Message}. Se reintentará en el próximo arranque del servicio.");
+            catch (Exception ex) { Logger.Warning($"[Gamepad] Steam filter rollback requires review: {ex.Message}"); }
         }
     }
 

@@ -7,8 +7,14 @@
 let seats         = [];
 let seatInventory = { monitors: [], audioOutputs: [], audioInputs: [], devices: [] };
 let seatTimer     = null;
+let seatPoll = null;
+let seatReadSequence = 0;
+let seatAcceptedSequence = 0;
+const SEAT_READ_DEADLINE_MS = 8000;
 let activeTab     = 'sessions';
 let editingSeat   = null;   // puesto abierto en el modal (null = nuevo)
+let seatEditorGeneration = 0;
+let seatEditorInventoryRead = null;
 let identifyTimer = null;   // consulta de qué dispositivo se está pulsando (con el modal abierto)
 
 // Other: cualquier otro USB externo; el servicio lo reserva para el usuario del puesto (ACL del dispositivo).
@@ -240,49 +246,109 @@ function stopHardwareIdentify() { clearInterval(hwIdentifyTimer); hwIdentifyTime
 // ── Mapa de monitores ──────────────────────────────────────────────────────
 
 let mapMonitors = [];   // inventario para el mapa: tamaño de cada monitor y cuál es el de la consola
+let mapOmittedPaths = new Set(); // geometría conservada, no presente en el último inventario
+let monitorMapRequest = null;
+const MONITOR_MAP_DEADLINE_MS = 8000;
+
+// Solo los datos que consume este mapa y su bandeja de hardware. La geometría
+// puede no estar disponible; renderMonitorTile ya aplica su propio fallback.
+function validMonitorMapInventory(inv) {
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const id = value => typeof value === 'string' && value.length > 0;
+  const entries = (list, valid) => Array.isArray(list) && list.every(item => record(item) && valid(item));
+  return record(inv) &&
+    entries(inv.monitors, m => id(m.devicePath) && typeof m.friendlyName === 'string' && typeof m.primary === 'boolean') &&
+    entries(inv.devices, d => id(d.usbPort) && typeof d.kind === 'string' && typeof d.name === 'string') &&
+    entries(inv.audioOutputs, a => id(a.id) && typeof a.name === 'string');
+}
+
+function runningFullMonitorPaths() {
+  return new Set(seats.filter(s => s.state === 'Running' && s.monitor?.area === 'Full')
+    .map(s => s.monitor.devicePath));
+}
+
+// Al cambiar los puestos, descartar solo la geometría conservada que ya no
+// corresponde a una omisión esperada. El inventario fresco sigue intacto.
+function retireOmittedMonitorGeometry() {
+  if (!mapOmittedPaths.size) return;
+  const omittedPaths = runningFullMonitorPaths();
+  mapMonitors = mapMonitors.filter(m => !mapOmittedPaths.has(m.devicePath) || omittedPaths.has(m.devicePath));
+  for (const path of mapOmittedPaths) if (!omittedPaths.has(path)) mapOmittedPaths.delete(path);
+}
 
 // El inventario pregunta a la consola por los monitores: se pide al abrir la pestaña y tras
 // guardar o borrar, no en cada refresco de 3 s.
 async function loadMonitorMap() {
-  const res = await api('GET', '/api/seats/inventory');
-  if (res && res.ok) {
-    const inv = await res.json();
-    hwFree = { devices: inv.devices || [], audioOutputs: inv.audioOutputs || [] };
-    hwLoaded = true;
+  monitorMapRequest?.abort();
+  const controller = new AbortController();
+  monitorMapRequest = controller;
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), MONITOR_MAP_DEADLINE_MS);
+  let inv = null;
+  try {
+    const read = async () => {
+      const res = await api('GET', '/api/seats/inventory', undefined, controller.signal);
+      if (controller.signal.aborted || !res?.ok) return null;
+      return res.json();
+    };
+    inv = await Promise.race([read(), cancelled]);
+  } catch {
+    // Una respuesta incompleta no reemplaza el último inventario aceptado.
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (monitorMapRequest !== controller) return;
+  monitorMapRequest = null;
+  if (!controller.signal.aborted && validMonitorMapInventory(inv)) {
     // El inventario omite los monitores en uso entero por un puesto encendido: se conserva lo
     // que ya se sabía de ellos (su tamaño) para que el mapa no cambie de forma.
-    const fresh = inv.monitors || [];
+    const fresh = inv.monitors;
     const paths = new Set(fresh.map(m => m.devicePath));
-    mapMonitors = [...fresh, ...mapMonitors.filter(m => !paths.has(m.devicePath) && seatsOn(m.devicePath).length)];
+    const omittedPaths = runningFullMonitorPaths();
+    const retained = mapMonitors.filter(m => !paths.has(m.devicePath) && omittedPaths.has(m.devicePath));
+    mapOmittedPaths = new Set(retained.map(m => m.devicePath));
+    mapMonitors = [...fresh, ...retained];
+    hwFree = { devices: inv.devices, audioOutputs: inv.audioOutputs };
+    hwLoaded = true;
   }
   renderMonitorMap();
   renderHardwarePool();
 }
 
-function seatsOn(path) {
-  return seats.filter(s => s.monitor && s.monitor.devicePath === path);
-}
-
 function renderMonitorMap() {
   const box = document.getElementById('seat-monitor-map');
   const mons = new Map(mapMonitors.map(m => [m.devicePath, m]));
-  for (const s of seats)
-    if (s.monitor && !mons.has(s.monitor.devicePath))
-      mons.set(s.monitor.devicePath, { devicePath: s.monitor.devicePath, friendlyName: s.monitor.friendlyName });
+  // Group once per repaint; retain seat and monitor insertion order.
+  const byMonitor = new Map();
+  for (const s of seats) {
+    if (!s.monitor) continue;
+    const path = s.monitor.devicePath;
+    if (!byMonitor.has(path)) byMonitor.set(path, []);
+    byMonitor.get(path).push(s);
+    if (!mons.has(path))
+      mons.set(path, { devicePath: path, friendlyName: s.monitor.friendlyName });
+  }
   box.classList.toggle('hidden', mons.size === 0);
   // Primero el de la consola, después los que tienen puestos.
+  const count = m => byMonitor.get(m.devicePath)?.length || 0;
   const list = [...mons.values()].sort((a, b) =>
-    (!!b.primary - !!a.primary) || (seatsOn(b.devicePath).length - seatsOn(a.devicePath).length));
+    (!!b.primary - !!a.primary) || (count(b) - count(a)));
   renderInto(box, `
     <div class="monitor-map-title">${esc(t('seat.mapTitle'))}</div>
-    <div class="monitor-map-list">${list.map(renderMonitorTile).join('')}</div>`);
+    <div class="monitor-map-list">${list.map(m => renderMonitorTile(m, byMonitor.get(m.devicePath) || [])).join('')}</div>`);
+}
+
+function hasMonitorMapGeometry(m) {
+  return m && Number.isSafeInteger(m.width) && m.width > 0 &&
+    Number.isSafeInteger(m.height) && m.height > 0;
 }
 
 // El monitor como cuadrícula de 2×2: cada puesto en sus celdas y lo libre cubierto con las
 // partes más grandes. En el principal, la primera parte libre es de la consola (como en el
 // servicio) y el resto queda libre.
-function renderMonitorTile(m) {
-  const on = seatsOn(m.devicePath);
+function renderMonitorTile(m, on) {
   let free = 0b1111;
   for (const s of on) free &= ~seatCells(s.monitor.area);
   const freeParts = coverFree(free);
@@ -290,13 +356,18 @@ function renderMonitorTile(m) {
     ...on.map(s => renderMonitorZone(m, s.monitor.area || 'Full', s, false)),
     ...freeParts.map((a, i) => renderMonitorZone(m, a, null, m.primary && i === 0)),
   ];
-  const ratio = m.width > 0 && m.height > 0 ? `${m.width} / ${m.height}` : '16 / 9';
+  const knownGeometry = hasMonitorMapGeometry(m);
+  // Si falta la geometría del monitor, el modo de un único puesto de pantalla
+  // completa sirve para la forma de la miniatura, no como resolución del monitor.
+  const configured = on.length === 1 && (on[0].monitor.area || 'Full') === 'Full' ? on[0].monitor : null;
+  const preview = knownGeometry ? m : configured;
+  const ratio = hasMonitorMapGeometry(preview) ? `${preview.width} / ${preview.height}` : '16 / 9';
   return `
     <div class="monitor-tile">
       <div class="monitor-screen" style="aspect-ratio:${ratio}">${zones.join('')}</div>
       <div class="monitor-stand"></div>
       <div class="monitor-name">${esc(m.friendlyName)}</div>
-      <div class="monitor-meta">${m.width > 0 ? `${m.width}×${m.height}` : '&nbsp;'}${m.primary
+      <div class="monitor-meta">${knownGeometry ? `${m.width}×${m.height}` : '&nbsp;'}${m.primary
           ? ` <span class="seat-tag">${esc(t('seat.primaryTag'))}</span>` : ''}</div>
     </div>`;
 }
@@ -355,7 +426,7 @@ function switchTab(tab) {
     loadSeats();
     loadMonitorMap();
     startHardwareIdentify();
-    if (!seatTimer) seatTimer = setInterval(whenVisible(loadSeats), 3000);
+    if (!seatTimer) seatTimer = setInterval(whenVisible(pollSeats), 3000);
   } else {
     clearInterval(seatTimer);
     seatTimer = null;
@@ -365,13 +436,63 @@ function switchTab(tab) {
 
 document.addEventListener('DOMContentLoaded', async () => {
   if (!await I18n.ready) return; if (location.hash === '#seats') switchTab('seats'); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && seatTimer) loadSeats(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) retireSeatPoll();
+  else if (seatTimer) pollSeats();
+});
 
-async function loadSeats() {
-  const res = await api('GET', '/api/seats');
-  if (!res) return;
-  seats = await res.json();
-  renderSeats();
+// Validar los campos que consume el panel antes de reemplazar la lista aceptada.
+// Las dimensiones desconocidas siguen usando el fallback del mapa.
+function validSeatSnapshot(snapshot) {
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const string = value => typeof value === 'string';
+  const id = value => string(value) && value.length > 0;
+  return Array.isArray(snapshot) && snapshot.every(s => record(s) &&
+    id(s.id) && string(s.name) && id(s.state) &&
+    (s.monitor == null || (record(s.monitor) && id(s.monitor.devicePath) && string(s.monitor.friendlyName))) &&
+    Array.isArray(s.devices) && s.devices.every(d => record(d) &&
+      string(d.kind) && id(d.usbPort) && string(d.label)));
+}
+
+// Compartir sólo el sondeo: un refresco tras una acción debe iniciar su propia lectura.
+function retireSeatPoll() {
+  const previous = seatPoll;
+  seatPoll = null;
+  previous?.controller.abort();
+}
+
+async function pollSeats() {
+  if (document.hidden) return;
+  if (seatPoll) return seatPoll.promise;
+  const controller = new AbortController();
+  const request = { controller, promise: loadSeats(false, controller) };
+  seatPoll = request;
+  try { await request.promise; }
+  finally { if (seatPoll === request) seatPoll = null; }
+}
+
+async function loadSeats(renderWhenHidden = true, controller = new AbortController()) {
+  const sequence = ++seatReadSequence;
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), SEAT_READ_DEADLINE_MS);
+  let snapshot;
+  try {
+    const read = async () => {
+      const res = await api('GET', '/api/seats', undefined, controller.signal);
+      if (controller.signal.aborted || !res?.ok || sequence <= seatAcceptedSequence) return null;
+      return res.json();
+    };
+    snapshot = await Promise.race([read(), cancelled]);
+  } catch { return; }
+  finally { clearTimeout(deadline); }
+  // Un refresco lento no debe reemplazar otro ya aceptado ni borrar su geometría.
+  if (controller.signal.aborted || sequence <= seatAcceptedSequence || !validSeatSnapshot(snapshot)) return;
+  seatAcceptedSequence = sequence;
+  seats = snapshot;
+  retireOmittedMonitorGeometry();
+  if (renderWhenHidden || activeTab === 'seats') renderSeats();
 }
 
 function renderSeats() {
@@ -505,10 +626,14 @@ async function deleteSeat(id, name) {
 
 // preset: { monitor, area } para un puesto nuevo creado desde una zona libre del mapa.
 async function openSeatModal(id, preset) {
+  closeSeatModal();
+  const generation = seatEditorGeneration;
   editingSeat = id ? seats.find(s => s.id === id) : null;
   const seat = editingSeat;
   if (!sessions.length) await loadSessions();
+  if (generation !== seatEditorGeneration) return;
   await loadSeatInventory();
+  if (generation !== seatEditorGeneration) return;
 
   document.getElementById('seat-modal-title').textContent = t(seat ? 'seat.editTitle' : 'seat.newTitle');
   document.getElementById('seat-error').style.display = 'none';
@@ -556,6 +681,7 @@ function updateSeatTestButtons() {
 // Lo abre el servicio, igual que el cliente RDP del puesto: si aquí da error, el puesto
 // tampoco tendrá micrófono. Se para solo a los 20 s, al cambiar de micrófono o al cerrar.
 let micMeterTimer = null, micMeterUntil = 0, micMeterSmooth = 0, micMeterHeard = false;
+let micMeterGeneration = 0;
 
 function toggleMicMeter() {
   if (micMeterTimer) { stopMicMeter(); return; }
@@ -567,16 +693,33 @@ function toggleMicMeter() {
   document.getElementById('seat-mic-meter').classList.remove('hidden');
   document.getElementById('seat-mic-test').textContent = t('seat.micStop');
   setMicStatus(t('seat.micSpeak'), '');
+  const generation = ++micMeterGeneration;
+  const current = () => {
+    if (generation !== micMeterGeneration) return false;
+    if (Date.now() > micMeterUntil || document.getElementById('seat-modal').classList.contains('hidden') ||
+        document.getElementById('seat-form').AudioIn.value !== id) { stopMicMeter(); return false; }
+    return true;
+  };
+  const fail = () => {
+    if (!current()) return;
+    stopMicMeter();
+    setMicStatus(t('error.request'), 'error');
+  };
   let busy = false;
   micMeterTimer = setInterval(async () => {
-    if (busy) return;
-    if (Date.now() > micMeterUntil || document.getElementById('seat-modal').classList.contains('hidden')) { stopMicMeter(); return; }
+    if (!current() || busy) return;
     busy = true;
     try {
       const res = await api('GET', `/api/seats/identify/mic?id=${encodeURIComponent(id)}`);
-      if (!res || !res.ok) return;
-      const { level, error } = await res.json();
+      if (!current()) return;
+      if (!res || !res.ok) { fail(); return; }
+      const data = await res.json();
+      if (!current()) return;
+      if (!data || typeof data !== 'object' || Array.isArray(data) ||
+          (data.error != null && typeof data.error !== 'string')) { fail(); return; }
+      const { level, error } = data;
       if (error) { stopMicMeter(); setMicStatus(t('seat.micError', { error: I18n.message(error) }), 'error'); return; }
+      if (!Number.isFinite(level) || level < 0) { fail(); return; }
       // Escala logarítmica (como un vúmetro): la voz normal queda a media barra.
       const db = level > 0 ? 20 * Math.log10(level) : -60;
       const pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
@@ -585,11 +728,12 @@ function toggleMicMeter() {
       bar.style.width = `${micMeterSmooth}%`;
       document.getElementById('seat-mic-meter').setAttribute('aria-valuenow', String(Math.round(micMeterSmooth)));
       if (pct > 35 && !micMeterHeard) { micMeterHeard = true; setMicStatus(t('seat.micOk'), 'ok'); }
-    } finally { busy = false; }
+    } catch { fail(); } finally { busy = false; }
   }, 120);
 }
 
 function stopMicMeter() {
+  ++micMeterGeneration;
   clearInterval(micMeterTimer);
   micMeterTimer = null;
   const btn = document.getElementById('seat-mic-test');
@@ -648,26 +792,61 @@ function stopIdentify() {
   identifyTimer = null;
 }
 
-async function loadSeatInventory() {
-  const res = await api('GET', '/api/seats/inventory' + (editingSeat ? `?seatId=${editingSeat.id}` : ''));
-  seatInventory = res && res.ok ? await res.json() : { monitors: [], audioOutputs: [], audioInputs: [], devices: [] };
+async function loadSeatInventory(preserveOnFailure = false) {
+  const generation = seatEditorGeneration;
+  const controller = new AbortController();
+  seatEditorInventoryRead = controller;
+  const cancelled = new Promise(resolve => {
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+  });
+  const deadline = setTimeout(() => controller.abort(), SEAT_READ_DEADLINE_MS);
+  try {
+    let res;
+    const read = async () => {
+      res = await api('GET', '/api/seats/inventory' + (editingSeat ? `?seatId=${editingSeat.id}` : ''), undefined, controller.signal);
+      if (controller.signal.aborted || !res?.ok) return null;
+      return res.json();
+    };
+    const inv = await Promise.race([read(), cancelled]);
+    if (generation !== seatEditorGeneration) return false;
+    if (!controller.signal.aborted && validMonitorMapInventory(inv) && (inv.audioInputs == null ||
+        (Array.isArray(inv.audioInputs) && inv.audioInputs.every(a => a && typeof a.id === 'string' && typeof a.name === 'string')))) {
+      seatInventory = inv;
+      return true;
+    }
+    if (res || controller.signal.aborted) toast(t('toast.connectionError'), true);
+  } catch {
+    if (generation !== seatEditorGeneration) return false;
+    toast(t('toast.connectionError'), true);
+  } finally {
+    clearTimeout(deadline);
+    if (seatEditorInventoryRead === controller) seatEditorInventoryRead = null;
+  }
+  // Al abrir otro editor no reutilizar el inventario del puesto anterior.
+  if (!preserveOnFailure) seatInventory = { monitors: [], audioOutputs: [], audioInputs: [], devices: [] };
+  return false;
 }
 
 // Vuelve a buscar monitores y dispositivos (p. ej. tras enchufar un teclado) sin perder lo elegido.
 async function refreshSeatInventory() {
-  const f = document.getElementById('seat-form');
-  const keep = {
-    monitor: f.Monitor.value,
-    area:    f.Area.value || 'Full',
-    audio:   f.AudioOut.value,
-    mic:     f.AudioIn.value,
-    devices: new Set([...document.querySelectorAll('#seat-devices input:checked')].map(c => c.value)),
-  };
+  const generation = seatEditorGeneration;
   const btn = document.getElementById('seat-refresh');
+  if (btn.disabled) return;
   btn.disabled = true;
-  await loadSeatInventory();
-  renderSeatInventory(keep);
-  btn.disabled = false;
+  try {
+    if (await loadSeatInventory(true) && generation === seatEditorGeneration) {
+      const f = document.getElementById('seat-form');
+      renderSeatInventory({
+        monitor: f.Monitor.value,
+        area:    f.Area.value || 'Full',
+        audio:   f.AudioOut.value,
+        mic:     f.AudioIn.value,
+        devices: new Set([...document.querySelectorAll('#seat-devices input:checked')].map(c => c.value)),
+      });
+    }
+  } finally {
+    if (generation === seatEditorGeneration) btn.disabled = false;
+  }
 }
 
 function renderSeatInventory(sel) {
@@ -676,14 +855,14 @@ function renderSeatInventory(sel) {
   // Monitores: el inventario omite los de puestos encendidos; se añade el propio aunque no esté.
   const mons = [...seatInventory.monitors];
   if (seat && seat.monitor && !mons.some(m => m.devicePath === seat.monitor.devicePath))
-    mons.push({ devicePath: seat.monitor.devicePath, friendlyName: seat.monitor.friendlyName,
-                width: seat.monitor.width, height: seat.monitor.height });
+    // Las dimensiones guardadas corresponden al puesto, no necesariamente al monitor entero.
+    mons.push({ devicePath: seat.monitor.devicePath, friendlyName: seat.monitor.friendlyName });
   // Un monitor con dueño sigue disponible mientras le quede una mitad libre.
   fillSelect('seat-monitor', [{ v: '', label: t('seat.noMonitor') },
     ...mons.map(m => {
       const owners = seatMonitorOwners(m.devicePath);
       const full = !SEAT_AREAS.some(a => owners.every(o => !seatAreasOverlap(a, o.monitor.area || 'Full')));
-      const mode = m.active && m.width ? ` — ${m.width}×${m.height}` : '';
+      const mode = m.active && hasMonitorMapGeometry(m) ? ` — ${m.width}×${m.height}` : '';
       const names = owners.map(o => o.name).join(', ');
       const primary = m.primary ? ` · ${t('seat.primaryMonitor')}` : '';
       return { v: m.devicePath, label: `${m.friendlyName}${mode}${primary}${owners.length ? ` (${t('seat.assignedTo', { name: names })})` : ''}`,
@@ -813,7 +992,7 @@ function pickSeatArea(area) {
 function updateSeatModePlaceholders() {
   const f = document.getElementById('seat-form');
   const mon = selectedSeatMonitor();
-  const [w, h] = mon && mon.width && mon.height ? seatAreaSize(f.Area.value || 'Full', mon.width, mon.height) : [0, 0];
+  const [w, h] = hasMonitorMapGeometry(mon) ? seatAreaSize(f.Area.value || 'Full', mon.width, mon.height) : [0, 0];
   f.Width.placeholder  = w || t('seat.modeAuto');
   f.Height.placeholder = h || t('seat.modeAuto');
   updateSeatPreview();   // la zona elegida se ve también en la vista previa
@@ -839,13 +1018,32 @@ function fillSelect(selId, options, selected) {
   }
 }
 
-function closeSeatModal() { hide('seat-modal'); editingSeat = null; stopIdentify(); stopMicMeter(); setMicStatus(t('seat.micHint'), ''); }
+function closeSeatModal() {
+  ++seatEditorGeneration;
+  seatEditorInventoryRead?.abort();
+  seatEditorInventoryRead = null;
+  document.getElementById('seat-refresh').disabled = false;
+  document.getElementById('seat-form').querySelector('button[type=submit]').disabled = false;
+  hide('seat-modal');
+  editingSeat = null;
+  stopIdentify();
+  stopMicMeter();
+  setMicStatus(t('seat.micHint'), '');
+}
 
 async function submitSeat(e) {
   e.preventDefault();
   const f = e.target;
+  const generation = seatEditorGeneration;
+  const current = () => generation === seatEditorGeneration;
+  const btn = f.querySelector('button[type=submit]');
+  if (btn.disabled) return;
   const err = document.getElementById('seat-error');
-  const fail = msg => { err.textContent = msg; err.style.display = 'block'; };
+  const fail = msg => {
+    if (!current()) { toast(msg, true); return; }
+    err.textContent = msg;
+    err.style.display = 'block';
+  };
 
   const mon = selectedSeatMonitor();
   const num = el => parseInt(el.value, 10) || 0;
@@ -877,11 +1075,10 @@ async function submitSeat(e) {
   const before = id && seats.find(x => x.id === id);
   const running = before && (before.state === 'Running' || before.state === 'Starting');
   const restart = running && hardwareChanged(before, body);
-  if (restart && !await ask(t('ux.seat.restartConfirm', { name: before.name }), { ok: t('ux.seat.applyRestart') })) return;
-
-  const btn = f.querySelector('button[type=submit]');
   btn.disabled = true;
   try {
+    if (restart && !await ask(t('ux.seat.restartConfirm', { name: before.name }), { ok: t('ux.seat.applyRestart') })) return;
+    if (!current()) return;
     if (restart) {
       const stop = await api('POST', `/api/seats/${id}/stop`);
       if (!stop) return;
@@ -895,12 +1092,12 @@ async function submitSeat(e) {
       const start = await api('POST', `/api/seats/${id}/start`);
       if (start && !start.ok) toast(await start.text() || t('toast.connectionError'), true);
     }
-    closeSeatModal();
+    if (current()) closeSeatModal();
     toast(t(id ? 'seat.saved' : 'seat.created', { name: body.name }));
     loadSeats();
     loadMonitorMap();
   } finally {
-    btn.disabled = false;
+    if (current()) btn.disabled = false;
   }
 }
 
@@ -955,7 +1152,7 @@ function updateSeatPreview() {
   const sessionOpt = f.SessionId.selectedOptions[0];
   const name = f.Name.value.trim();
   const devices = [...document.querySelectorAll('#seat-devices input:checked')].map(c => c.dataset.kind);
-  const ratio = mon && mon.width > 0 && mon.height > 0 ? mon.width / mon.height : 16 / 9;
+  const ratio = hasMonitorMapGeometry(mon) ? mon.width / mon.height : 16 / 9;
   const pw = Math.round(Math.min(170, Math.max(110, 82 * ratio)));
   const chips = [];
   if (f.SessionId.value) chips.push(`<span class="chip chip-moonlight">${uiIcon('screen')}${esc(sessionOpt.textContent)}</span>`);

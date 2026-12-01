@@ -8,6 +8,13 @@ internal sealed class HidReportLayout
     /// <summary>Campo de array: Count huecos con los usos activos (teclas pulsadas).</summary>
     public sealed record ArrayField(byte ReportId, int BitOffset, int BitSize, int Count, ushort Page, ushort UsageMin, int LogicalMin);
 
+    // This parser runs in the privileged service on device-provided bytes.
+    private const int MaxDescriptorBytes = 1024;
+    private const int MaxReportBits = 4096 * 8;
+    private const int MaxInputValues = 4096;
+    private const int MaxGlobalDepth = 16;
+    private readonly Dictionary<byte, int> _reportBits = [];
+
     public List<Field> Fields { get; } = [];
     public List<ArrayField> Arrays { get; } = [];
     public bool UsesReportIds { get; private set; }
@@ -30,19 +37,28 @@ internal sealed class HidReportLayout
 
     public static HidReportLayout Parse(ReadOnlySpan<byte> d)
     {
+        if (d.Length == 0 || d.Length > MaxDescriptorBytes)
+            throw new InvalidDataException("Unsupported HID report descriptor length.");
         var l = new HidReportLayout();
         // Estado global (con pila para PUSH/POP) y local
         ushort page = 0; int logMin = 0, size = 0, count = 0; byte reportId = 0;
         var stack = new Stack<(ushort, int, int, int, byte)>();
         var usages = new List<uint>(); uint usageMin = 0, usageMax = 0; bool haveRange = false;
-        var offsets = new Dictionary<byte, int>();
+        var offsets = l._reportBits;
+        int inputValues = 0;
 
         for (int i = 0; i < d.Length;)
         {
             byte prefix = d[i];
-            if (prefix == 0xFE) { i += 3 + (i + 1 < d.Length ? d[i + 1] : 0); continue; }   // ítem largo
+            if (prefix == 0xFE)
+            {
+                if (d.Length - i < 3 || d[i + 1] > d.Length - i - 3)
+                    throw new InvalidDataException("Truncated HID long item.");
+                i += 3 + d[i + 1];
+                continue;
+            }
             int n = (prefix & 3) == 3 ? 4 : prefix & 3;
-            if (i + 1 + n > d.Length) break;
+            if (i + 1 + n > d.Length) throw new InvalidDataException("Truncated HID short item.");
             uint u = 0; for (int k = 0; k < n; k++) u |= (uint)d[i + 1 + k] << (8 * k);
             int s = n switch { 1 => (sbyte)u, 2 => (short)u, _ => (int)u };
             int tag = prefix & 0xFC;
@@ -53,11 +69,21 @@ internal sealed class HidReportLayout
                 // Globales
                 case 0x04: page = (ushort)u; break;
                 case 0x14: logMin = s; break;
-                case 0x74: size = (int)u; break;
-                case 0x84: reportId = (byte)u; l.UsesReportIds = true; break;
-                case 0x94: count = (int)u; break;
-                case 0xA4: stack.Push((page, logMin, size, count, reportId)); break;
-                case 0xB4: if (stack.Count > 0) (page, logMin, size, count, reportId) = stack.Pop(); break;
+                case 0x74:
+                    if (u > MaxReportBits) throw new InvalidDataException("HID report size is too large.");
+                    size = (int)u; break;
+                case 0x84:
+                    if (u is 0 or > byte.MaxValue) throw new InvalidDataException("Invalid HID report ID.");
+                    reportId = (byte)u; l.UsesReportIds = true; break;
+                case 0x94:
+                    if (u > MaxReportBits) throw new InvalidDataException("HID report count is too large.");
+                    count = (int)u; break;
+                case 0xA4:
+                    if (stack.Count == MaxGlobalDepth) throw new InvalidDataException("HID global state stack is too deep.");
+                    stack.Push((page, logMin, size, count, reportId)); break;
+                case 0xB4:
+                    if (stack.Count == 0) throw new InvalidDataException("Unmatched HID global state pop.");
+                    (page, logMin, size, count, reportId) = stack.Pop(); break;
                 // Locales
                 case 0x08: usages.Add(n == 4 ? u : ((uint)page << 16) | u); break;
                 case 0x18: usageMin = n == 4 ? u : ((uint)page << 16) | u; haveRange = true; break;
@@ -67,12 +93,20 @@ internal sealed class HidReportLayout
                 {
                     int off = offsets.GetValueOrDefault(reportId);
                     bool constant = (u & 1) != 0, variable = (u & 2) != 0, relative = (u & 4) != 0;
+                    if (size <= 0 || count <= 0 || (long)size * count > MaxReportBits - off)
+                        throw new InvalidDataException("Invalid HID input field dimensions.");
+                    if (!constant)
+                    {
+                        if (size > 32 || count > MaxInputValues - inputValues)
+                            throw new InvalidDataException("HID input fields exceed parser capacity.");
+                        inputValues += count;
+                    }
                     if (!constant && variable)
                     {
                         for (int k = 0; k < count; k++)
                         {
                             uint us = k < usages.Count ? usages[k]
-                                    : haveRange && usageMin + (uint)(k - usages.Count) <= usageMax ? usageMin + (uint)(k - usages.Count)
+                                    : haveRange && (ulong)usageMin + (uint)(k - usages.Count) <= usageMax ? usageMin + (uint)(k - usages.Count)
                                     : usages.Count > 0 ? usages[^1] : 0;
                             if (us != 0)
                                 l.Fields.Add(new Field(reportId, off + k * size, size, (ushort)(us >> 16), (ushort)us, logMin, relative));
@@ -93,16 +127,22 @@ internal sealed class HidReportLayout
                     break;
             }
         }
+        if (l.UsesReportIds && offsets.ContainsKey(0))
+            throw new InvalidDataException("Mixed numbered and unnumbered HID input reports.");
         return l;
     }
 
+    internal bool IsCompleteReport(byte id, int byteLength) =>
+        _reportBits.TryGetValue(id, out int bits) && byteLength >= (bits + 7) / 8;
+
     public static int Read(ReadOnlySpan<byte> data, int bitOffset, int bitSize, bool signed)
     {
+        if (bitOffset < 0 || bitSize is < 1 or > 32 || (long)bitOffset + bitSize > (long)data.Length * 8)
+            throw new InvalidDataException("HID field exceeds the supplied report.");
         long v = 0;
         for (int b = 0; b < bitSize; b++)
         {
             int bit = bitOffset + b;
-            if ((bit >> 3) >= data.Length) break;
             if ((data[bit >> 3] & (1 << (bit & 7))) != 0) v |= 1L << b;
         }
         if (signed && bitSize < 64 && (v & (1L << (bitSize - 1))) != 0) v -= 1L << bitSize;
@@ -114,8 +154,12 @@ internal sealed class HidReportLayout
 internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEvent> emit)
 {
     private int _buttons;                                   // bit n = botón n+1
-    private readonly HashSet<uint> _keys = [];              // (página << 16) | uso pulsados
-    private readonly HashSet<uint> _now = [];
+    // State is scoped to each report, not its usage page. The same physical
+    // scancode may occur in multiple reports or under multiple HID usages.
+    private readonly Dictionary<byte, HashSet<ushort>> _reportKeys = [];
+    private readonly Dictionary<ushort, int> _keys = [];
+    private readonly HashSet<ushort> _now = [];
+    private readonly Dictionary<byte, int> _reportButtons = [];
 
     // RI_MOUSE_* down/up por botón (1..5)
     private static readonly (ushort Down, ushort Up)[] ButtonFlags =
@@ -131,7 +175,9 @@ internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEven
             report = report[1..];
         }
 
-        int dx = 0, dy = 0, wheel = 0, hwheel = 0, buttons = _buttons;
+        // Do not convert a truncated or unknown report to zero-valued input.
+        if (!layout.IsCompleteReport(id, report.Length)) return;
+        int dx = 0, dy = 0, wheel = 0, hwheel = 0, buttons = 0;
         bool mouse = false, keyboard = false;
         _now.Clear();
 
@@ -147,11 +193,15 @@ internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEven
                 case 0x0C when f.Usage == 0x238: hwheel = v; mouse = true; break;
                 case 9 when f.Usage is >= 1 and <= 5:
                     mouse = true;
-                    if (v != 0) buttons |= 1 << (f.Usage - 1); else buttons &= ~(1 << (f.Usage - 1));
+                    if (v != 0) buttons |= 1 << (f.Usage - 1);
                     break;
                 case 7 or 0x0C:
                     keyboard = true;
-                    if (v != 0) _now.Add(((uint)f.Page << 16) | f.Usage);
+                    if (v != 0)
+                    {
+                        if (f.Page == 7 && f.Usage is >= 1 and <= 3) return;
+                        AddKey(f.Page, f.Usage);
+                    }
                     break;
             }
         }
@@ -161,15 +211,28 @@ internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEven
             keyboard = true;
             for (int k = 0; k < a.Count; k++)
             {
-                int v = HidReportLayout.Read(report, a.BitOffset + k * a.BitSize, a.BitSize, false);
+                int raw = HidReportLayout.Read(report, a.BitOffset + k * a.BitSize, a.BitSize, a.LogicalMin < 0);
+                long v = a.LogicalMin < 0 ? raw : (uint)raw;
                 if (v == 0) continue;
-                uint usage = (uint)(a.UsageMin + v - a.LogicalMin);
+                long usage = a.UsageMin + v - a.LogicalMin;
                 if (a.Page == 7 && usage is >= 1 and <= 3) return;   // ErrorRollOver: informe sin datos válidos
-                _now.Add(((uint)a.Page << 16) | usage);
+                if (usage is < 1 or > ushort.MaxValue) return;
+                AddKey(a.Page, (ushort)usage);
             }
         }
 
-        if (mouse) EmitMouse(dx, dy, buttons, wheel, hwheel);
+        if (mouse)
+        {
+            int combined = _buttons;
+            if (_reportButtons.GetValueOrDefault(id) != buttons)
+            {
+                if (buttons == 0) _reportButtons.Remove(id);
+                else _reportButtons[id] = buttons;
+                combined = 0;
+                foreach (int held in _reportButtons.Values) combined |= held;
+            }
+            EmitMouse(dx, dy, combined, wheel, hwheel);
+        }
         if (keyboard) EmitKeys(id);
     }
 
@@ -190,33 +253,44 @@ internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEven
         if (hwheel != 0) emit(new SeatInputEvent { Kind = SeatInputEvent.Mouse, Flags = 0x0800, Data = (short)(hwheel * 120) });
     }
 
+    private void AddKey(ushort page, ushort usage)
+    {
+        ushort sc = page == 7 ? HidKeys.Keyboard(usage) : HidKeys.Consumer(usage);
+        if (sc != 0) _now.Add(sc);
+    }
+
     private void EmitKeys(byte reportId)
     {
-        // Solo las teclas de este informe: un teclado con varios informes (teclas normales y
-        // multimedia) no debe soltar las de otro informe al llegar este.
-        var mine = KeysOfReport(reportId);
-        foreach (var k in _keys.Where(k => mine.Contains(k >> 16) && !_now.Contains(k)).ToList())
+        if (!_reportKeys.TryGetValue(reportId, out var previous))
         {
-            _keys.Remove(k);
-            Key(k, up: true);
+            if (_now.Count == 0) return;
+            previous = [];
+            _reportKeys.Add(reportId, previous);
         }
-        foreach (var k in _now)
-            if (_keys.Add(k)) Key(k, up: false);
+        foreach (ushort sc in previous)
+        {
+            if (_now.Contains(sc)) continue;
+            int count = _keys[sc] - 1;
+            if (count == 0)
+            {
+                _keys.Remove(sc);
+                Key(sc, up: true);
+            }
+            else _keys[sc] = count;
+        }
+        foreach (ushort sc in _now)
+        {
+            if (previous.Contains(sc)) continue;
+            int count = _keys.GetValueOrDefault(sc);
+            _keys[sc] = count + 1;
+            if (count == 0) Key(sc, up: false);
+        }
+        previous.Clear();
+        previous.UnionWith(_now);
     }
 
-    private HashSet<uint> KeysOfReport(byte id)
+    private void Key(ushort sc, bool up)
     {
-        var pages = new HashSet<uint>();
-        foreach (var f in layout.Fields) if (f.ReportId == id) pages.Add(f.Page);
-        foreach (var a in layout.Arrays) if (a.ReportId == id) pages.Add(a.Page);
-        return pages;
-    }
-
-    private void Key(uint key, bool up)
-    {
-        ushort page = (ushort)(key >> 16), usage = (ushort)key;
-        ushort sc = page == 7 ? HidKeys.Keyboard(usage) : HidKeys.Consumer(usage);
-        if (sc == 0) return;
         ushort flags = (ushort)((up ? 0x01 : 0) | ((sc & 0x100) != 0 ? 0x02 : 0) | ((sc & 0x200) != 0 ? 0x04 : 0));
         emit(new SeatInputEvent { Kind = SeatInputEvent.Keyboard, Code = (ushort)(sc & 0xFF), Flags = flags });
     }
@@ -225,8 +299,11 @@ internal sealed class HidTranslator(HidReportLayout layout, Action<SeatInputEven
     public void ReleaseAll()
     {
         if (_buttons != 0) EmitMouse(0, 0, 0, 0, 0);
-        foreach (var k in _keys) Key(k, up: true);
+        _reportButtons.Clear();
+        foreach (ushort sc in _keys.Keys) Key(sc, up: true);
         _keys.Clear();
+        _reportKeys.Clear();
+        _now.Clear();
     }
 }
 

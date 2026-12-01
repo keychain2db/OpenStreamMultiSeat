@@ -4,7 +4,7 @@ using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Json;
+
 
 namespace OpenStreamMS.Services.Seats;
 
@@ -28,10 +28,42 @@ internal static class UsbCapture
     private static readonly object _journalLock = new();
 
     /// <summary>Un nodo pasado a WinUSB y lo que tenía antes (null si no se pudo saber).</summary>
-    internal sealed record CaptureRecord(string Id, string? ClassGuid = null, string? Inf = null);
+    internal sealed record CaptureRecord(string Id, string? ClassGuid = null, string? Inf = null,
+        InterfaceRegistration? Registration = null);
+
+    // A missing Registration denotes a pre-existing record whose original
+    // registry value was never captured. A present record with null Original
+    // instead means that the value was confirmed absent before capture.
+    internal sealed record InterfaceRegistration(string[]? Original)
+    {
+        internal string[] Applied()
+        {
+            Validate(Original);
+            var values = Original ?? [];
+            return values.Any(v => Guid.Parse(v) == InterfaceGuid)
+                ? values.ToArray() : [.. values, InterfaceGuid.ToString("B")];
+        }
+
+        internal static void Validate(string[]? values)
+        {
+            if (values is not null && (values.Length > 32 ||
+                values.Any(v => v is null || v.Length > 38 || !Guid.TryParse(v, out var guid) || guid == Guid.Empty)))
+                throw new InvalidDataException("Unsupported USB interface GUID registration.");
+        }
+
+        internal static bool Same(string[]? left, string[]? right) => left is null || right is null
+            ? left == right : left.SequenceEqual(right, StringComparer.Ordinal);
+
+        internal void RequireRecordedState(string[]? actual)
+        {
+            Validate(actual);
+            if (!Same(actual, Original) && !Same(actual, Applied()))
+                throw new InvalidOperationException("USB interface registration changed outside OpenStreamMS; retaining rollback evidence.");
+        }
+    }
 
     /// <summary>Nodos capturados por un puesto encendido en esta ejecución: no se restauran al llegar.</summary>
-    private static readonly HashSet<string> _active = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, Guid> _active = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Copia en memoria de los ids anotados, para el aviso de llegada (tiene que ser rápido).</summary>
     private static HashSet<string> _journalIds = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> _restoring = new(StringComparer.OrdinalIgnoreCase);
@@ -69,26 +101,67 @@ internal static class UsbCapture
     /// <summary>El nodo está en WinUSB por un puesto o un mando asignado en esta ejecución.</summary>
     public static bool IsCaptured(string instanceId)
     {
-        lock (_journalLock) return _active.Contains(instanceId);
+        lock (_journalLock) return _active.ContainsKey(instanceId);
     }
 
     /// <summary>Pasa el nodo a WinUSB. Devuelve false si no se pudo (el puesto sigue con Raw Input).</summary>
-    public static bool Capture(string instanceId)
+    public static bool Capture(string instanceId, Guid owner)
+    {
+        if (owner == Guid.Empty) throw new ArgumentException("Capture requires a lifecycle owner.", nameof(owner));
+        lock (DeviceRollbackJournal.MutationGate)
+        {
+            // Only the original lifecycle may reuse its capture; never adopt a
+            // device owned by another reader or reinstall beneath it.
+            lock (_journalLock)
+                if (_active.TryGetValue(instanceId, out var currentOwner)) return currentOwner == owner;
+            return CaptureCore(instanceId, owner);
+        }
+    }
+
+    private static bool CaptureCore(string instanceId, Guid owner)
     {
         // Lo que tenía antes, para devolvérselo al apagar. Si ya estaba anotado (quedó capturado
         // de una ejecución anterior) se conserva esa anotación: ahora mismo tendría WinUSB.
-        var (cls, inf) = OriginalDriver(instanceId);
-        bool fresh = Journal(add: new CaptureRecord(instanceId, cls, inf));
-        if (!fresh)
-            cls = ReadJournal().FirstOrDefault(r => r.Id.Equals(instanceId, StringComparison.OrdinalIgnoreCase))?.ClassGuid ?? cls;
+        string? cls;
+        InterfaceRegistration registration;
+        try
+        {
+            DeviceRollbackJournal.RequireNoLegacy(JournalPath);
+            if (!DeviceRollbackJournal.ValidDeviceId(instanceId) || !instanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Only valid USB device instance IDs may be captured.");
+            var existing = ReadJournal().FirstOrDefault(r => r.Id.Equals(instanceId, StringComparison.OrdinalIgnoreCase));
+            var (actualClass, actualInf) = OriginalDriver(instanceId);
+            var actualRegistration = ReadInterfaceGuids(instanceId);
+            if (existing is null)
+            {
+                if (!Guid.TryParse(actualClass, out _) || !ValidInf(actualInf) || string.Equals(actualInf, "winusb.inf", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Cannot establish the original USB driver; refusing capture.");
+                registration = new InterfaceRegistration(actualRegistration);
+                InterfaceRegistration.Validate(registration.Applied());
+                Journal(add: new CaptureRecord(instanceId, actualClass, actualInf, registration));
+                cls = actualClass;
+            }
+            else
+            {
+                registration = existing.Registration ?? throw new InvalidOperationException(
+                    "Original USB interface registration is unknown; review the earlier rollback record.");
+                registration.RequireRecordedState(actualRegistration);
+                if (!(string.Equals(actualInf, existing.Inf, StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(actualClass, existing.ClassGuid, StringComparison.OrdinalIgnoreCase)) &&
+                    !(string.Equals(actualInf, "winusb.inf", StringComparison.OrdinalIgnoreCase) &&
+                      string.Equals(actualClass, UsbDeviceClass, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("USB driver changed outside OpenStreamMS.");
+                cls = existing.ClassGuid;
+            }
+        }
+        catch (Exception ex) { Logger.Warning($"[SeatUsb] Capture refused: {ex.Message}"); return false; }
         // Activo antes de instalar: el cambio de driver dispara el aviso de llegada, y
         // WatchArrivals no debe tomarlo por uno que quedó capturado y devolverlo.
-        lock (_journalLock) _active.Add(instanceId);
+        lock (_journalLock) _active.Add(instanceId, owner);
         try
         {
             // WinUSB lee DeviceInterfaceGUIDs al arrancar: sin él no expone interfaz que abrir.
-            using (var k = Registry.LocalMachine.CreateSubKey($@"SYSTEM\CurrentControlSet\Enum\{instanceId}\Device Parameters"))
-                k.SetValue("DeviceInterfaceGUIDs", new[] { InterfaceGuid.ToString("B") }, RegistryValueKind.MultiString);
+            SetInterfaceGuids(instanceId, registration, restore: false);
 
             if (Setup.Install(instanceId, winUsb: true, rollbackClass: cls))
             {
@@ -97,50 +170,84 @@ internal static class UsbCapture
                 bool cycled = GamepadSessionIsolation.UsbPort.Cycle(instanceId, out var detail);
                 Logger.Log($"[SeatUsb] {instanceId}: el cambio a WinUSB quedó pendiente (lo tenía abierto otro proceso); " +
                            (cycled ? $"se ha reconectado su puerto USB ({detail})." : $"no se pudo reconectar el puerto ({detail})."));
+                if (!cycled) throw new InvalidOperationException("WinUSB installation requires restart; retaining rollback evidence.");
             }
+            var (installedClass, installedInf) = OriginalDriver(instanceId);
+            if (!string.Equals(installedClass, UsbDeviceClass, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(installedInf, "winusb.inf", StringComparison.OrdinalIgnoreCase) ||
+                !InterfaceRegistration.Same(ReadInterfaceGuids(instanceId), registration.Applied()))
+                throw new InvalidOperationException("WinUSB driver or interface registration is not confirmed.");
             return true;
         }
         catch (Exception ex)
         {
             lock (_journalLock) _active.Remove(instanceId);
             Logger.Warning($"[SeatUsb] No se pudo pasar {instanceId} a WinUSB: {ex.Message}");
-            // Install deja la clase como estaba si falla: el nodo sigue con su driver. Solo se
-            // olvida si la anotación era nueva; una anterior sigue pendiente de restaurar.
-            if (fresh) Journal(remove: instanceId);
+            // Retain the protected rollback record: a failed native operation may have changed the device.
             return false;
         }
     }
 
     /// <summary>
-    /// Devuelve el nodo a su driver de antes (el del fabricante si lo tenía), o al HID de
-    /// Windows (<c>input.inf</c>) si aquel ya no está disponible.
+    /// Restores only the recorded driver. If the original is unavailable, retain the rollback record.
     /// </summary>
-    public static bool Release(string instanceId)
+    public static bool Release(string instanceId, Guid owner)
     {
-        var record = ReadJournal().FirstOrDefault(r => r.Id.Equals(instanceId, StringComparison.OrdinalIgnoreCase))
-                     ?? new CaptureRecord(instanceId);
+        lock (DeviceRollbackJournal.MutationGate)
+        {
+            lock (_journalLock)
+                if (!_active.TryGetValue(instanceId, out var currentOwner) || currentOwner != owner) return false;
+            return ReleaseCore(instanceId);
+        }
+    }
+
+    private static bool ReleaseCore(string instanceId)
+    {
         bool ok = false;
         try
         {
-            Setup.Install(instanceId, winUsb: false, preferInf: record.Inf);
+            var record = ReadJournal().FirstOrDefault(r => r.Id.Equals(instanceId, StringComparison.OrdinalIgnoreCase));
+            if (record is null) return false;
+            var registration = record.Registration ?? throw new InvalidOperationException(
+                "Original USB interface registration is unknown; manual rollback review required.");
+            registration.RequireRecordedState(ReadInterfaceGuids(instanceId));
+            var (actualClass, actualInf) = OriginalDriver(instanceId);
+            if (string.Equals(actualInf, "winusb.inf", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.Equals(actualClass, UsbDeviceClass, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Unexpected WinUSB device class; retaining rollback evidence.");
+                if (Setup.Install(instanceId, winUsb: false, preferInf: record.Inf))
+                    throw new InvalidOperationException("USB restoration requires reboot; retaining rollback evidence.");
+                (actualClass, actualInf) = OriginalDriver(instanceId);
+            }
+            if (!string.Equals(actualInf, record.Inf, StringComparison.OrdinalIgnoreCase) ||
+                     !string.Equals(actualClass, record.ClassGuid, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("USB driver no longer matches the recorded change; retaining rollback evidence.");
+            SetInterfaceGuids(instanceId, registration, restore: true);
+            Journal(remove: instanceId);
             ok = true;
         }
         catch (Exception ex) { Logger.Warning($"[SeatUsb] No se pudo restaurar el driver de {instanceId}: {ex.Message}"); }
-        lock (_journalLock) _active.Remove(instanceId);
+        finally { lock (_journalLock) _active.Remove(instanceId); }
         // Si falla queda anotado y se reintenta al volver a conectarse o en el próximo arranque.
-        if (ok) Journal(remove: instanceId);
         return ok;
     }
 
     /// <summary>Restaura lo que quedara capturado de una ejecución anterior (caída, apagado brusco).</summary>
     public static void RestoreAll()
     {
+        lock (DeviceRollbackJournal.MutationGate) RestoreInactive();
+    }
+
+    private static void RestoreInactive()
+    {
         var pending = new List<string>();
         foreach (var r in ReadJournal())
         {
+            if (IsCaptured(r.Id)) continue;
             if (!GamepadSessionIsolation.Cm.Exists(r.Id)) { pending.Add(r.Id); continue; }
             Logger.Log($"[SeatUsb] Restaurando el driver de {r.Id} (quedó capturado).");
-            Release(r.Id);
+            ReleaseCore(r.Id);
         }
         if (pending.Count > 0)
             Logger.Log($"[SeatUsb] {pending.Count} dispositivo(s) capturados están desconectados; se restaurarán al conectarse: {string.Join(", ", pending)}");
@@ -157,14 +264,20 @@ internal static class UsbCapture
             // Aviso en un hilo del sistema: aquí solo se decide; el cambio de driver va aparte.
             lock (_journalLock)
             {
-                if (!_journalIds.Contains(id) || _active.Contains(id) || !_restoring.Add(id)) return;
+                if (!_journalIds.Contains(id) || _active.ContainsKey(id) || !_restoring.Add(id)) return;
             }
             Task.Run(() =>
             {
                 try
                 {
-                    Logger.Log($"[SeatUsb] {id} se ha conectado y quedó capturado de antes: se devuelve a su driver.");
-                    Release(id);
+                    lock (DeviceRollbackJournal.MutationGate)
+                    {
+                        // The arrival may predate a new capture or a completed release.
+                        lock (_journalLock)
+                            if (!_journalIds.Contains(id) || _active.ContainsKey(id)) return;
+                        Logger.Log($"[SeatUsb] {id} se ha conectado y quedó capturado de antes: se devuelve a su driver.");
+                        ReleaseCore(id);
+                    }
                 }
                 finally { lock (_journalLock) _restoring.Remove(id); }
             });
@@ -178,33 +291,90 @@ internal static class UsbCapture
             using var dev = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{instanceId}");
             string? cls = dev?.GetValue("ClassGUID") as string;
             string? inf = null;
-            if (dev?.GetValue("Driver") is string driverKey)
+            if (dev?.GetValue("Driver") is string driverKey && driverKey.Split('\\') is { Length: 2 } parts &&
+                Guid.TryParse(parts[0], out _) && parts[1].Length == 4 && parts[1].All(char.IsAsciiDigit))
             {
                 using var drv = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Control\Class\{driverKey}");
                 inf = drv?.GetValue("InfPath") as string;
             }
-            // Ya en WinUSB (quedó así por un fallo): no es el driver original.
-            if (inf is not null && inf.Equals("winusb.inf", StringComparison.OrdinalIgnoreCase)) return (null, null);
             return (cls, inf);
         }
         catch { return (null, null); }
     }
 
+    private const string InterfaceValue = "DeviceInterfaceGUIDs";
+
+    private static string[]? ReadInterfaceGuids(string instanceId)
+    {
+        if (!DeviceRollbackJournal.ValidDeviceId(instanceId) || !instanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Invalid USB interface registration target.");
+        using var device = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{instanceId}")
+            ?? throw new InvalidOperationException("USB device registry key is unavailable.");
+        using var parameters = device.OpenSubKey("Device Parameters");
+        return ReadInterfaceValue(parameters);
+    }
+
+    private static string[]? ReadInterfaceValue(RegistryKey? parameters)
+    {
+        var value = parameters?.GetValue(InterfaceValue, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (value is null)
+        {
+            if (parameters?.GetValueNames().Contains(InterfaceValue, StringComparer.OrdinalIgnoreCase) == true)
+                throw new InvalidDataException("USB interface registration exists but cannot be read.");
+            return null;
+        }
+        if (value is not string[] entries || parameters!.GetValueKind(InterfaceValue) != RegistryValueKind.MultiString)
+            throw new InvalidDataException("Unsupported USB interface registration type.");
+        InterfaceRegistration.Validate(entries);
+        return entries;
+    }
+
+    private static void SetInterfaceGuids(string instanceId, InterfaceRegistration record, bool restore)
+    {
+        // The existing device key is required; never create a missing devnode.
+        using var device = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{instanceId}", writable: true)
+            ?? throw new InvalidOperationException("USB device registry key is unavailable.");
+        var desired = restore ? record.Original : record.Applied();
+        using (var existing = device.OpenSubKey("Device Parameters", writable: true))
+        {
+            var actual = ReadInterfaceValue(existing);
+            record.RequireRecordedState(actual);
+            if (InterfaceRegistration.Same(actual, desired)) return;
+            if (existing is not null)
+            {
+                if (desired is null) existing.DeleteValue(InterfaceValue, throwOnMissingValue: true);
+                else existing.SetValue(InterfaceValue, desired, RegistryValueKind.MultiString);
+                existing.Flush();
+            }
+            else
+            {
+                using var created = device.CreateSubKey("Device Parameters", writable: true)
+                    ?? throw new InvalidOperationException("Could not open USB device parameters.");
+                record.RequireRecordedState(ReadInterfaceValue(created));
+                created.SetValue(InterfaceValue, desired!, RegistryValueKind.MultiString);
+                created.Flush();
+            }
+        }
+        if (!InterfaceRegistration.Same(ReadInterfaceGuids(instanceId), desired))
+            throw new InvalidOperationException("USB interface registration could not be verified.");
+    }
+
+    private static bool ValidInf(string? value) => value is { Length: > 4 and <= 128 } &&
+        value.EndsWith(".inf", StringComparison.OrdinalIgnoreCase) &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.');
+
     private static List<CaptureRecord> ReadJournal()
     {
         lock (_journalLock)
         {
-            if (!File.Exists(JournalPath)) return [];
-            string json;
-            try { json = File.ReadAllText(JournalPath); }
-            catch { return []; }
-            try { return JsonSerializer.Deserialize<List<CaptureRecord>>(json) ?? []; }
-            catch (JsonException)
-            {
-                // Formato anterior: solo los ids.
-                try { return (JsonSerializer.Deserialize<List<string>>(json) ?? []).Select(id => new CaptureRecord(id)).ToList(); }
-                catch { return []; }
-            }
+            var records = DeviceRollbackJournal.Read<CaptureRecord>(DeviceRollbackJournal.UsbKey, r => r.Id);
+            if (records.Any(r => !r.Id.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase) ||
+                !Guid.TryParse(r.ClassGuid, out _) || !ValidInf(r.Inf) || string.Equals(r.Inf, "winusb.inf", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Invalid USB driver rollback record.");
+            foreach (var record in records)
+                if (record.Registration is { } registration)
+                    InterfaceRegistration.Validate(registration.Applied());
+            return records;
         }
     }
 
@@ -221,8 +391,7 @@ internal static class UsbCapture
                 added = true;
             }
             if (remove is not null) list.RemoveAll(r => r.Id.Equals(remove, StringComparison.OrdinalIgnoreCase));
-            Directory.CreateDirectory(Path.GetDirectoryName(JournalPath)!);
-            File.WriteAllText(JournalPath, JsonSerializer.Serialize(list));
+            DeviceRollbackJournal.Write(DeviceRollbackJournal.UsbKey, list, r => r.Id);
             _journalIds = list.Select(r => r.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             return added;
         }
@@ -261,13 +430,13 @@ internal static class UsbCapture
         /// winUsb: fuerza el modelo de <c>winusb.inf</c> (cambiando antes la clase a USBDevice, como
         /// hace el Administrador de dispositivos al elegir "Dispositivo WinUsb"); si falla después
         /// de cambiar la clase, la devuelve a <paramref name="rollbackClass"/> para no dejar el nodo
-        /// sin driver. Si no, instala el driver compatible de <paramref name="preferInf"/> (el que
-        /// tenía antes) o, si ya no está, el de <c>input.inf</c>, que vuelve a poner la clase HID.
+        /// sin driver. Otherwise restore only the recorded compatible INF.
         /// Lanza una excepción si no se pudo.
         /// </summary>
         public static bool Install(string instanceId, bool winUsb, string? rollbackClass = null, string? preferInf = null)
         {
             IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (set == new IntPtr(-1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             var dev = new SP_DEVINFO_DATA { cbSize = Marshal.SizeOf<SP_DEVINFO_DATA>() };
             bool classChanged = false;
             try
@@ -284,10 +453,12 @@ internal static class UsbCapture
                     byte* dip = stackalloc byte[DIP_SIZE];
                     new Span<byte>(dip, DIP_SIZE).Clear();
                     *(int*)dip = DIP_SIZE;
-                    SetupDiGetDeviceInstallParamsW(set, ref dev, dip);
+                    if (!SetupDiGetDeviceInstallParamsW(set, ref dev, dip))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
                     *(int*)(dip + 4) |= DI_ENUMSINGLEINF;
                     *(int*)(dip + 8) |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
                     string inf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF", "winusb.inf") + "\0";
+                    if (inf.Length > 260) throw new InvalidOperationException("Windows INF path exceeds SetupAPI capacity.");
                     fixed (char* c = inf) Buffer.MemoryCopy(c, dip + DIP_PATH_OFFSET, 520, inf.Length * 2);
                     if (!SetupDiSetDeviceInstallParamsW(set, ref dev, dip))
                         throw new InvalidOperationException($"SetupDiSetDeviceInstallParams ({Marshal.GetLastWin32Error()})");
@@ -297,11 +468,10 @@ internal static class UsbCapture
                 if (!SetupDiBuildDriverInfoList(set, ref dev, listType))
                     throw new InvalidOperationException($"SetupDiBuildDriverInfoList ({Marshal.GetLastWin32Error()})");
 
-                // Por orden de preferencia: winusb.inf, o el driver de antes y si no input.inf.
+                // Restore only the recorded driver. A missing original requires review.
                 string[] wanted = winUsb ? ["winusb.inf"]
-                    : new[] { preferInf, "input.inf" }
-                        .Where(f => !string.IsNullOrEmpty(f) && !f.Equals("winusb.inf", StringComparison.OrdinalIgnoreCase))
-                        .Select(f => f!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    : ValidInf(preferInf) && !string.Equals(preferInf, "winusb.inf", StringComparison.OrdinalIgnoreCase)
+                        ? [preferInf!] : throw new InvalidOperationException("Original USB INF is unavailable.");
 
                 byte* drv = stackalloc byte[DRVINFO_SIZE];
                 byte* det = stackalloc byte[8192];
@@ -310,10 +480,20 @@ internal static class UsbCapture
                 {
                     new Span<byte>(drv, DRVINFO_SIZE).Clear();
                     *(int*)drv = DRVINFO_SIZE;
-                    if (!SetupDiEnumDriverInfoW(set, ref dev, listType, i, drv)) break;
+                    if (!SetupDiEnumDriverInfoW(set, ref dev, listType, i, drv))
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error == 259) break; // ERROR_NO_MORE_ITEMS
+                        throw new System.ComponentModel.Win32Exception(error);
+                    }
+                    new Span<byte>(det, 8192).Clear();
                     *(int*)det = DETAIL_SIZE;
-                    SetupDiGetDriverInfoDetailW(set, ref dev, drv, det, 8192, out _);
-                    string infName = Path.GetFileName(new string((char*)(det + DETAIL_INF_OFFSET)));
+                    if (!SetupDiGetDriverInfoDetailW(set, ref dev, drv, det, 8192, out _) && Marshal.GetLastWin32Error() != 122)
+                        continue; // ERROR_INSUFFICIENT_BUFFER still provides fixed fields.
+                    var infField = new ReadOnlySpan<char>((char*)(det + DETAIL_INF_OFFSET), 260);
+                    int terminator = infField.IndexOf('\0');
+                    if (terminator <= 0) continue;
+                    string infName = Path.GetFileName(new string(infField[..terminator]));
                     int rank = Array.FindIndex(wanted, w => w.Equals(infName, StringComparison.OrdinalIgnoreCase));
                     if (rank >= 0 && rank < bestRank) { best = i; bestRank = rank; }
                 }
@@ -327,7 +507,7 @@ internal static class UsbCapture
                 if (!DiInstallDevice(IntPtr.Zero, set, ref dev, drv, 0, out bool needReboot))
                     throw new InvalidOperationException($"DiInstallDevice ({Marshal.GetLastWin32Error():X})");
                 classChanged = false;
-                Logger.Log($"[SeatUsb] {instanceId} → {new string((char*)(drv + 16))} ({wanted[bestRank]}).");
+                Logger.Log($"[SeatUsb] {instanceId} → {wanted[bestRank]}.");
                 return needReboot;
             }
             catch when (classChanged && rollbackClass is not null)
@@ -361,7 +541,8 @@ internal sealed unsafe class UsbHidReader : IDisposable
     private readonly string _instanceId;
     private readonly Action<SeatInputEvent> _emit;
     private readonly Thread _thread;
-    private volatile bool _stopping;
+    private readonly UsbReaderLifetime _lifetime = new();
+    internal Task Completion => _lifetime.Completion;
     private SafeFileHandle? _file;
     private IntPtr _winusb;
     private readonly object _handleLock = new();
@@ -371,14 +552,14 @@ internal sealed unsafe class UsbHidReader : IDisposable
         _instanceId = instanceId;
         _emit = emit;
         // Prioridad alta: con el juego cargando la CPU, cada informe sale sin esperar turno.
-        _thread = new Thread(Run) { IsBackground = true, Name = $"SeatUsb {instanceId}", Priority = ThreadPriority.Highest };
+        _thread = new Thread(() => _lifetime.RunWorker(Run)) { IsBackground = true, Name = $"SeatUsb {instanceId}", Priority = ThreadPriority.Highest };
         _thread.Start();
     }
 
     private void Run()
     {
         string? lastError = null;
-        while (!_stopping)
+        while (!_lifetime.Stopping)
         {
             try
             {
@@ -387,35 +568,33 @@ internal sealed unsafe class UsbHidReader : IDisposable
                     if (error != lastError) Logger.Warning($"[SeatUsb] Esperando a {_instanceId}: {error}");
                     lastError = error;
                     Close();
-                    Thread.Sleep(1000);
+                    _lifetime.RetryDelay();
                     continue;
                 }
+                if (_lifetime.Stopping) break;
                 lastError = null;
                 Logger.Log($"[SeatUsb] Leyendo {_instanceId} ({layout.Summary}).");
                 var state = new HidTranslator(layout, _emit);
                 var managed = new byte[packet];
-                int traced = 0;
-                fixed (byte* buf = managed)
-                    while (!_stopping && WinUsb_ReadPipe(_winusb, pipe, buf, packet, out int read, IntPtr.Zero))
-                    {
-                        if (read <= 0) continue;
-                        // Diagnóstico: tamaño e ID de los primeros informes, nunca su contenido. En un
-                        // teclado son las teclas pulsadas (al encender un puesto, a menudo la
-                        // contraseña), y el log acaba en paquetes de diagnóstico (#101).
-                        if (traced < 8)
+                try
+                {
+                    using var request = _lifetime.CreateReadRequest();
+                    int errorCode = 0;
+                    fixed (byte* buf = managed)
+                        while (request.Read(_file!, _winusb, pipe, buf, packet, out int read, out errorCode))
                         {
-                            traced++;
-                            Logger.Log($"[SeatUsb] informe de {read} bytes" + (layout.UsesReportIds ? $" (ID {managed[0]})." : "."));
+                            if (_lifetime.Stopping) break;
+                            if (read <= 0 || read > managed.Length) continue;
+                            state.OnReport(new ReadOnlySpan<byte>(buf, read));
                         }
-                        state.OnReport(new ReadOnlySpan<byte>(buf, read));
-                    }
-                state.ReleaseAll();
-                if (!_stopping) Logger.Warning($"[SeatUsb] {_instanceId} desconectado ({Marshal.GetLastWin32Error()}).");
+                    if (!_lifetime.Stopping) Logger.Warning($"[SeatUsb] {_instanceId} desconectado ({errorCode}).");
+                }
+                finally { state.ReleaseAll(); }
             }
             catch (Exception ex)
             {
                 Logger.Warning($"[SeatUsb] {_instanceId}: {ex.Message}");
-                Thread.Sleep(1000);
+                _lifetime.RetryDelay();
             }
             finally { Close(); }
         }
@@ -427,14 +606,14 @@ internal sealed unsafe class UsbHidReader : IDisposable
         pipe = 0; packet = 8; layout = HidReportLayout.Empty;
         var g = UsbCapture.InterfaceGuid;
         int cr = CM_Get_Device_Interface_List_SizeW(out int len, ref g, _instanceId, 0);
-        if (cr != 0 || len <= 1) return $"sin interfaz WinUSB (CM {cr})";
+        if (cr != 0 || len is <= 1 or > 32768) return $"sin interfaz WinUSB (CM {cr})";
         var list = new char[len];
         if ((cr = CM_Get_Device_Interface_ListW(ref g, _instanceId, list, len, 0)) != 0) return $"sin interfaz WinUSB (CM {cr})";
         string path = new string(list).TrimEnd('\0').Split('\0')[0];
         if (path.Length == 0) return "sin interfaz WinUSB";
 
         var file = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000 /*OVERLAPPED*/, IntPtr.Zero);
-        if (file.IsInvalid) return $"CreateFile {Marshal.GetLastWin32Error()}";
+        if (file.IsInvalid) { int error = Marshal.GetLastWin32Error(); file.Dispose(); return $"CreateFile {error}"; }
         if (!WinUsb_Initialize(file, out var winusb)) { int e = Marshal.GetLastWin32Error(); file.Dispose(); return $"WinUsb_Initialize {e}"; }
         lock (_handleLock) { _file = file; _winusb = winusb; }
 
@@ -447,22 +626,23 @@ internal sealed unsafe class UsbHidReader : IDisposable
             if (!WinUsb_QueryPipe(winusb, 0, e, pi)) continue;
             if (*(int*)pi == 3 /*interrupt*/ && (pi[4] & 0x80) != 0) { pipe = pi[4]; packet = *(ushort*)(pi + 6); break; }
         }
-        if (pipe == 0) return $"sin endpoint de interrupción ({ifd[4]} endpoints)";
+        if (pipe == 0 || packet is <= 0 or > 4096) return $"sin endpoint de interrupción ({ifd[4]} endpoints)";
 
         // Descriptor de informe HID: GET_DESCRIPTOR(0x22) dirigido a la interfaz, pidiendo justo la
         // longitud que anuncia su descriptor HID (algunos ratones no responden si se pide de más).
         int want = ReportDescriptorLength(winusb, iface);
         int err = 0;
         byte* rd = stackalloc byte[1024];
-        for (int attempt = 0; attempt < 3 && layout.Fields.Count == 0 && layout.Arrays.Count == 0; attempt++)
+        for (int attempt = 0; !_lifetime.Stopping && attempt < 3 && layout.Fields.Count == 0 && layout.Arrays.Count == 0; attempt++)
         {
             int n = attempt == 2 ? 1024 : (want is > 0 and <= 1024 ? want : 1024);
             ulong setup = 0x81UL | (6UL << 8) | (0x2200UL << 16) | ((ulong)iface << 32) | ((ulong)n << 48);
-            if (WinUsb_ControlTransfer(winusb, setup, rd, n, out int rdl, IntPtr.Zero) && rdl > 0)
+            if (WinUsb_ControlTransfer(winusb, setup, rd, n, out int rdl, IntPtr.Zero) && rdl > 0 && rdl <= n)
                 layout = HidReportLayout.Parse(new ReadOnlySpan<byte>(rd, rdl));
             else err = Marshal.GetLastWin32Error();
         }
 
+        if (_lifetime.Stopping) return "reader stopped";
         if (layout.Fields.Count == 0 && layout.Arrays.Count == 0)
         {
             // Sin descriptor utilizable: protocolo "boot" (formato fijo) si es un ratón o teclado boot.
@@ -470,6 +650,7 @@ internal sealed unsafe class UsbHidReader : IDisposable
                 return $"descriptor HID no disponible (err {err}, longitud {want}) y no es un dispositivo boot (protocolo {protocol})";
             ulong setProtocol = 0x21UL | (0x0BUL << 8) | (0UL << 16) | ((ulong)iface << 32);   // SET_PROTOCOL(boot)
             bool protoOk = WinUsb_ControlTransfer(winusb, setProtocol, null, 0, out _, IntPtr.Zero);
+            if (!protoOk) return "HID boot protocol rejected";
             layout = boot;
             Logger.Warning($"[SeatUsb] {_instanceId}: sin descriptor HID (err {err}, longitud {want}); protocolo boot {(protoOk ? "activado" : $"rechazado ({Marshal.GetLastWin32Error()})")}.");
         }
@@ -480,15 +661,29 @@ internal sealed unsafe class UsbHidReader : IDisposable
     private static int ReportDescriptorLength(IntPtr winusb, byte iface)
     {
         byte* cfg = stackalloc byte[1024];
-        if (!WinUsb_GetDescriptor(winusb, 2 /*configuración*/, 0, 0, cfg, 1024, out int len)) return 0;
+        if (!WinUsb_GetDescriptor(winusb, 2 /*configuración*/, 0, 0, cfg, 1024, out int len) || len is <= 0 or > 1024) return 0;
+        return FindReportDescriptorLength(new ReadOnlySpan<byte>(cfg, len), iface);
+    }
+
+    internal static int FindReportDescriptorLength(ReadOnlySpan<byte> configuration, byte iface)
+    {
         bool inIface = false;
-        for (int i = 0; i + 1 < len && cfg[i] > 0; i += cfg[i])
+        for (int i = 0; i < configuration.Length;)
         {
-            byte type = cfg[i + 1];
-            if (type == 4) inIface = i + 2 < len && cfg[i + 2] == iface;
-            else if (type == 0x21 && inIface && i + 8 < len)
-                for (int k = 0; k < cfg[i + 5] && i + 8 + k * 3 < len; k++)
-                    if (cfg[i + 6 + k * 3] == 0x22) return cfg[i + 7 + k * 3] | (cfg[i + 8 + k * 3] << 8);
+            int length = configuration[i];
+            if (length < 2 || length > configuration.Length - i) return 0;
+            var descriptor = configuration.Slice(i, length);
+            if (descriptor[1] == 4)
+                inIface = length >= 9 && descriptor[2] == iface && descriptor[3] == 0;
+            else if (descriptor[1] == 0x21 && inIface && length >= 6)
+            {
+                int count = descriptor[5];
+                if (count > (length - 6) / 3) return 0;
+                for (int k = 0; k < count; k++)
+                    if (descriptor[6 + k * 3] == 0x22)
+                        return descriptor[7 + k * 3] | (descriptor[8 + k * 3] << 8);
+            }
+            i += length;
         }
         return 0;
     }
@@ -497,24 +692,18 @@ internal sealed unsafe class UsbHidReader : IDisposable
     {
         lock (_handleLock)
         {
-            if (_winusb != IntPtr.Zero) { WinUsb_Free(_winusb); _winusb = IntPtr.Zero; }
+            if (_winusb != IntPtr.Zero)
+            {
+                if (!WinUsb_Free(_winusb)) throw new InvalidOperationException("WinUSB interface retirement failed.");
+                _winusb = IntPtr.Zero;
+            }
             _file?.Dispose();
             _file = null;
         }
     }
 
-    public void Dispose()
-    {
-        _stopping = true;
-        lock (_handleLock)
-        {
-            // Desbloquea el ReadPipe en curso.
-            if (_winusb != IntPtr.Zero)
-                for (byte p = 0x81; p < 0x90; p++) WinUsb_AbortPipe(_winusb, p);
-            _file?.Dispose();
-        }
-        _thread.Join(2000);
-    }
+    // The seat must retain capture ownership until Completion is signaled.
+    public void Dispose() => _lifetime.RequestStop();
 
     [DllImport("cfgmgr32", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_List_SizeW(out int len, ref Guid g, string inst, int f);
     [DllImport("cfgmgr32", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_Interface_ListW(ref Guid g, string inst, char[] buf, int len, int f);
@@ -523,8 +712,6 @@ internal sealed unsafe class UsbHidReader : IDisposable
     [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_Free(IntPtr w);
     [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_QueryInterfaceSettings(IntPtr w, byte alt, byte* desc);
     [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_QueryPipe(IntPtr w, byte alt, byte idx, byte* info);
-    [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_ReadPipe(IntPtr w, byte pipe, byte* buf, int len, out int read, IntPtr ov);
-    [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_AbortPipe(IntPtr w, byte pipe);
     [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_GetDescriptor(IntPtr w, byte type, byte index, ushort lang, byte* buf, int len, out int read);
     [DllImport("winusb", SetLastError = true)] static extern bool WinUsb_ControlTransfer(IntPtr w, ulong setup, byte* buf, int len, out int read, IntPtr ov);
 }

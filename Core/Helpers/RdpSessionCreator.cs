@@ -3,7 +3,7 @@ using OpenStreamMS.Core.Api;
 using OpenStreamMS.Services;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
+using System.Security.Principal;
 using ServiceController = System.ServiceProcess.ServiceController;
 using ServiceControllerStatus = System.ServiceProcess.ServiceControllerStatus;
 
@@ -37,6 +37,9 @@ namespace OpenStreamMS.Core.Helpers
         static extern bool WTSQuerySessionInformation(
             IntPtr hServer, int sessionId, WTS_INFO_CLASS wtsInfoClass,
             out IntPtr ppBuffer, out int pBytesReturned);
+
+        [DllImport("kernel32.dll")]
+        static extern uint WTSGetActiveConsoleSessionId();
 
         [DllImport("wtsapi32.dll")]
         static extern void WTSFreeMemory(IntPtr pMemory);
@@ -103,7 +106,7 @@ namespace OpenStreamMS.Core.Helpers
 
         /// <summary>
         /// Loopback alternativo: permite que el RDP local no choque con conexiones
-        /// RDP reales a 127.0.0.1 y que cmdkey guarde credenciales para un target
+        /// RDP reales a 127.0.0.1 y que Credential Manager guarde credenciales para un target
         /// que no afecta a otros usos de TERMSRV.
         /// </summary>
         const string LoopbackHost = "127.0.0.2";
@@ -128,7 +131,7 @@ namespace OpenStreamMS.Core.Helpers
             if (!string.Equals(key?.GetValue("LoadableProtocol_Object") as string, RemoteIddProviderClsid,
                                StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
-                    "[RDP] Captura RemoteIdd sin su proveedor en RDP-Tcp: instálalo con Native/RemoteIdd/Provider/install.ps1.");
+                    "[RDP] RemoteIdd provider is not configured. A reviewed trusted-signed deployment is required; legacy installation is disabled.");
             return LoopbackHost;
         }
 
@@ -146,6 +149,8 @@ namespace OpenStreamMS.Core.Helpers
                                               RdpDisplayOptions? display = null)
         {
             freeRdpPid = 0;
+            var expectedSid = ResolveExpectedSid(user) ??
+                throw new InvalidOperationException("[RDP] Could not resolve the requested Windows account SID.");
             display ??= RdpDisplayOptions.Default;
             string address = RdpAddress(remoteIdd);
 
@@ -164,7 +169,7 @@ namespace OpenStreamMS.Core.Helpers
             // leen al aceptarla): dos conexiones a la vez se pisarian los valores.
             lock (ConnectLock)
             {
-                int existing = FindSessionByUsername(user.Username);
+                int existing = FindSessionByPrincipal(user, expectedSid);
                 if (existing >= 0)
                 {
                     Logger.Log($"[RDP] Sesion existente para '{user.Username}': {existing}");
@@ -187,7 +192,7 @@ namespace OpenStreamMS.Core.Helpers
                     try
                     {
                         Logger.Log($"[RDP] Sin sesion para '{user.Username}', creando via mstsc (AVC444 hw)...");
-                        return CreateSessionWithMstsc(user, address, rdpWidth, rdpHeight,
+                        return CreateSessionWithMstsc(user, expectedSid, address, rdpWidth, rdpHeight,
                                                       rdpFrameRate, rdpColorDepth, display, out freeRdpPid);
                     }
                     catch (Exception ex)
@@ -199,7 +204,7 @@ namespace OpenStreamMS.Core.Helpers
 
                 Logger.Log($"[RDP] Sin sesion para '{user.Username}', creando via FreeRDP...");
                 int pid = 0;
-                uint id = WithMstscError(mstscError, () => CreateSessionWithFreeRdp(user, address, rdpWidth, rdpHeight,
+                uint id = WithMstscError(mstscError, () => CreateSessionWithFreeRdp(user, expectedSid, address, rdpWidth, rdpHeight,
                                                                                 rdpFrameRate, rdpColorDepth, display, out pid));
                 freeRdpPid = pid;
                 return id;
@@ -233,7 +238,7 @@ namespace OpenStreamMS.Core.Helpers
         /// sesión, sus procesos y Sunshine siguen vivos.
         /// </para>
         /// </summary>
-        public static uint Reconnect(StreamUserConfig user, uint sessionId,
+        internal static uint Reconnect(StreamUserConfig user, uint sessionId, RdpLogonBinding binding,
                                      int rdpWidth, int rdpHeight,
                                      int rdpFrameRate, int rdpColorDepth,
                                      out int clientPid,
@@ -255,15 +260,24 @@ namespace OpenStreamMS.Core.Helpers
 
             lock (ConnectLock)
             {
-                if (remoteIdd) ApplyRemoteIddMode(rdpWidth, rdpHeight, rdpFrameRate, display.Scale);
+                var expectedSid = ResolveExpectedSid(user) ??
+                    throw new InvalidOperationException("[RDP] Could not resolve the requested Windows account SID.");
+                if (binding.SessionId != sessionId || !binding.AccountSid.Equals(expectedSid))
+                    throw new InvalidOperationException("[RDP] Reconnect does not match the originally bound account/session.");
+                ulong logonId = binding.LogonId;
+                var target = RequireReconnectTarget(user, expectedSid, sessionId, logonId);
 
-                if (!WTSDisconnectSession(IntPtr.Zero, (int)sessionId, true))
-                    Logger.Warning($"[RDP] WTSDisconnectSession({sessionId}) falló: {Marshal.GetLastWin32Error()}");
+                if (target.State != WtsDisconnected && !WTSDisconnectSession(IntPtr.Zero, (int)sessionId, false))
+                    throw new InvalidOperationException($"[RDP] WTSDisconnectSession failed: {Marshal.GetLastWin32Error()}");
 
                 var sw = Stopwatch.StartNew();
-                while (sw.Elapsed.TotalSeconds < 10 &&
-                       EnumerateSessions(logSessions: false).FirstOrDefault(s => s.SessionId == sessionId) is { State: not WtsDisconnected })
-                    Thread.Sleep(50);
+                while (RequireReconnectTarget(user, expectedSid, sessionId, logonId).State != WtsDisconnected)
+                {
+                    if (sw.Elapsed.TotalSeconds >= 10)
+                        throw new TimeoutException("[RDP] Original session did not disconnect; no replacement client started.");
+                    Thread.Sleep(100);
+                }
+                if (remoteIdd) ApplyRemoteIddMode(rdpWidth, rdpHeight, rdpFrameRate, display.Scale);
 
                 // Con otra sesión del mismo usuario abierta (la de consola), "una sesión por
                 // usuario" podría devolverle esa en vez de la desconectada.
@@ -272,27 +286,64 @@ namespace OpenStreamMS.Core.Helpers
                 uint id;
                 if (preferMstsc)
                 {
-                    try { id = CreateSessionWithMstsc(user, address, rdpWidth, rdpHeight, rdpFrameRate, rdpColorDepth, display, out clientPid); }
+                    try { id = CreateSessionWithMstsc(user, expectedSid, address, rdpWidth, rdpHeight, rdpFrameRate, rdpColorDepth, display, out clientPid, expectedSessionId: sessionId, expectedLogonId: logonId); }
                     catch (Exception ex)
                     {
+                        if (RequireReconnectTarget(user, expectedSid, sessionId, logonId).State != WtsDisconnected)
+                            throw new InvalidOperationException("[RDP] Original session is no longer disconnected; fallback refused.", ex);
                         Logger.Warning($"[RDP] mstsc falló al reconectar ({ex.Message}); reintentando con FreeRDP...");
                         int pid = 0;
-                        id = WithMstscError(ex, () => CreateSessionWithFreeRdp(user, address, rdpWidth, rdpHeight,
-                                                                               rdpFrameRate, rdpColorDepth, display, out pid));
+                        id = WithMstscError(ex, () => CreateSessionWithFreeRdp(user, expectedSid, address, rdpWidth, rdpHeight,
+                                                                               rdpFrameRate, rdpColorDepth, display, out pid, expectedSessionId: sessionId, expectedLogonId: logonId));
                         clientPid = pid;
                     }
                 }
                 else
                 {
-                    id = CreateSessionWithFreeRdp(user, address, rdpWidth, rdpHeight, rdpFrameRate, rdpColorDepth, display,
-                                                  out clientPid, microphone);
+                    id = CreateSessionWithFreeRdp(user, expectedSid, address, rdpWidth, rdpHeight, rdpFrameRate, rdpColorDepth, display,
+                                                  out clientPid, microphone, expectedSessionId: sessionId, expectedLogonId: logonId);
                 }
 
-                if (id != sessionId)
-                    Logger.Warning($"[RDP] La reconexión cayó en la sesión {id} en lugar de la {sessionId}.");
                 Logger.Log($"[RDP] Sesión {id} reconectada en {sw.ElapsedMilliseconds} ms.");
                 return id;
             }
+        }
+
+        // Runtime-only identity: a service restart must not silently restore an old binding.
+        internal sealed record RdpLogonBinding(uint SessionId, SecurityIdentifier AccountSid, ulong LogonId);
+
+        internal static RdpLogonBinding CaptureLogonBinding(StreamUserConfig user, uint sessionId)
+        {
+            var sid = ResolveExpectedSid(user) ??
+                throw new InvalidOperationException("[RDP] Could not resolve the requested Windows account SID.");
+            var logon = ProcessInSession.GetSessionLogonId(sessionId, sid) ??
+                throw new InvalidOperationException("[RDP] Could not bind the selected Windows logon.");
+            RequireReconnectTarget(user, sid, sessionId, logon);
+            return new(sessionId, sid, logon);
+        }
+
+        internal static bool MatchesBoundLogon(RdpLogonBinding? binding, uint sessionId,
+                                               uint consoleSessionId, Func<uint, SecurityIdentifier, ulong?> query)
+        {
+            return binding is not null && sessionId != 0 && sessionId != consoleSessionId &&
+                   binding.SessionId == sessionId && query(sessionId, binding.AccountSid) == binding.LogonId;
+        }
+
+        internal static void RequireBoundLogon(RdpLogonBinding? binding, uint sessionId)
+        {
+            if (!MatchesBoundLogon(binding, sessionId, WTSGetActiveConsoleSessionId(), ProcessInSession.GetSessionLogonId))
+                throw new InvalidOperationException("[RDP] The originally bound isolated logon is no longer available.");
+        }
+
+        static RdpSessionInfo RequireReconnectTarget(StreamUserConfig user, SecurityIdentifier expectedSid,
+                                                     uint sessionId, ulong logonId)
+        {
+            var target = EnumerateSessions(logSessions: false).FirstOrDefault(s => s.SessionId == sessionId);
+            if (target is null || SelectSession([target], user,
+                    id => ProcessInSession.HasSessionUserSid((uint)id, expectedSid, logonId), rdpOnly: false,
+                    consoleSessionId: WTSGetActiveConsoleSessionId()) < 0)
+                throw new InvalidOperationException("[RDP] Original isolated logon is no longer available.");
+            return target;
         }
 
         /// <summary>
@@ -332,19 +383,13 @@ namespace OpenStreamMS.Core.Helpers
         /// <summary>wfreerdp con un argumento que no entiende: imprime la ayuda y sale.</summary>
         const int ErrBadArgument = -1001;
 
-        static readonly Regex FreeRdpNoise = new(
-            @"\[(freerdp_warn_deprecated|warn_contact_details|warn_credential_args|wf_has_console)\]",
-            RegexOptions.Compiled);
-        /// <summary>"[20:01:36:712] [24520:000083fc] " al principio de cada línea de wfreerdp.</summary>
-        static readonly Regex FreeRdpLinePrefix = new(@"^\[[\d:]+\] \[[0-9a-fA-F:]+\] ", RegexOptions.Compiled);
-
         /// <summary>Explica en una frase el código de salida de wfreerdp.</summary>
         static string ExplainFreeRdpExit(int exitCode, int rdpWidth, int rdpHeight) => exitCode switch
         {
             // Con RemoteIdd suele ser un modo de pantalla que el driver no anuncia.
             ErrRpcInitiatedDisconnect =>
                 $"El servidor cerro la conexion: la resolucion {rdpWidth}x{rdpHeight} puede no estar " +
-                "entre los modos del driver de pantalla (con RemoteIdd, mira remoteidd-driver.log).",
+                "entre los modos del driver de pantalla (consulta el diagnostico del controlador).",
             ErrPreConnectFailed =>
                 "FreeRDP fallo antes de conectar (PRE_CONNECT_FAILED): no pudo cargar algun canal o " +
                 "complemento, por ejemplo el audio o el microfono.",
@@ -417,6 +462,30 @@ namespace OpenStreamMS.Core.Helpers
             return false;
         }
 
+        // Never retry logoff or terminate user processes by a reused numeric session ID.
+        // Missing bindings are only recoverable after the session ID is verifiably absent.
+        internal static bool LogoffBoundSession(uint sessionId, RdpLogonBinding? binding, TimeSpan timeout)
+        {
+            if (sessionId == 0) return false;
+            var sessions = EnumerateSessions(logSessions: false);
+            if (sessions.Count == 0) return false; // enumeration failed or not authoritative
+            var target = sessions.FirstOrDefault(s => s.SessionId == sessionId);
+            if (target is null) return true;
+            if (target.WinStationName.Equals("Console", StringComparison.OrdinalIgnoreCase) ||
+                !MatchesBoundLogon(binding, sessionId, WTSGetActiveConsoleSessionId(), ProcessInSession.GetSessionLogonId))
+                return false;
+            if (!WTSLogoffSession(IntPtr.Zero, (int)sessionId, false)) return false;
+
+            var sw = Stopwatch.StartNew();
+            while (sw.Elapsed < timeout)
+            {
+                sessions = EnumerateSessions(logSessions: false);
+                if (sessions.Count != 0 && !sessions.Any(s => s.SessionId == sessionId)) return true;
+                Thread.Sleep(250);
+            }
+            return false;
+        }
+
         /// <summary>Usuario de la sesión como "DOMINIO\usuario", o null si no tiene.</summary>
         public static string? GetSessionAccount(uint sessionId)
         {
@@ -425,11 +494,57 @@ namespace OpenStreamMS.Core.Helpers
             return string.IsNullOrEmpty(s.Domain) ? s.Username : $"{s.Domain}\\{s.Username}";
         }
 
+        // Explicit administrator cleanup of a dedicated local account. Capture every
+        // target's logon before issuing any logoff; do not adopt a replacement logon.
+        internal static void LogoffLocalAccountSessions(string username, SecurityIdentifier expectedSid)
+        {
+            var user = new StreamUserConfig { Username = username, Domain = "." };
+            var sessions = EnumerateSessions(logSessions: false);
+            if (sessions.Count == 0 || !expectedSid.Equals(ResolveExpectedSid(user)))
+                throw new InvalidOperationException("Could not verify the local account or enumerate Windows sessions.");
+            var bindings = BindLocalAccountLogons(sessions, user, expectedSid,
+                WTSGetActiveConsoleSessionId(), ProcessInSession.GetSessionLogonId);
+            foreach (var binding in bindings)
+                if (!LogoffBoundSession(binding.SessionId, binding, TimeSpan.FromSeconds(30)))
+                    throw new InvalidOperationException("Could not safely log off the dedicated Windows account.");
+            RequireNoLocalAccountSessions(username);
+        }
+
+        internal static void RequireNoLocalAccountSessions(string username)
+        {
+            var sessions = EnumerateSessions(logSessions: false);
+            var user = new StreamUserConfig { Username = username, Domain = "." };
+            if (sessions.Count == 0 || sessions.Any(info =>
+                string.Equals(info.Username, username, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(info.Domain) || SamePrincipal(info, user))))
+                throw new InvalidOperationException("The dedicated account is still signed in or session state is unavailable.");
+        }
+
+        internal static List<RdpLogonBinding> BindLocalAccountLogons(IEnumerable<RdpSessionInfo> sessions,
+            StreamUserConfig user, SecurityIdentifier expectedSid, uint consoleSessionId,
+            Func<uint, SecurityIdentifier, ulong?> query)
+        {
+            var bindings = new List<RdpLogonBinding>();
+            foreach (var info in sessions)
+            {
+                if (!string.Equals(info.Username, user.Username, StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.IsNullOrWhiteSpace(info.Domain))
+                    throw new InvalidOperationException("Windows account domain could not be verified.");
+                if (!SamePrincipal(info, user)) continue;
+                if (info.SessionId <= 0 || (uint)info.SessionId == consoleSessionId ||
+                    info.WinStationName.Equals("Console", StringComparison.OrdinalIgnoreCase) ||
+                    query((uint)info.SessionId, expectedSid) is not { } logon)
+                    throw new InvalidOperationException("Dedicated account has an unverified or physical-console logon.");
+                bindings.Add(new((uint)info.SessionId, expectedSid, logon));
+            }
+            return bindings;
+        }
+
         /// <summary>Sesiones (salvo la 0) en las que ha iniciado sesión ese usuario local.</summary>
         public static List<uint> FindUserSessions(string username) =>
             EnumerateSessions(logSessions: false)
                 .Where(s => s.SessionId != 0 &&
-                            string.Equals(s.Username, username, StringComparison.OrdinalIgnoreCase))
+                            SamePrincipal(s, new StreamUserConfig { Username = username }))
                 .Select(s => (uint)s.SessionId)
                 .ToList();
 
@@ -469,9 +584,10 @@ namespace OpenStreamMS.Core.Helpers
         /// como el micrófono "Remote Audio". Null = sin micrófono. Elegirlo por id necesita el
         /// wfreerdp parcheado (FreeRDP/patches); el original ignora dev: y usa el predeterminado.
         /// </param>
-        static uint CreateSessionWithFreeRdp(StreamUserConfig user, string address, int rdpWidth, int rdpHeight,
+        static uint CreateSessionWithFreeRdp(StreamUserConfig user, SecurityIdentifier expectedSid, string address, int rdpWidth, int rdpHeight,
                                              int rdpFrameRate, int rdpColorDepth, RdpDisplayOptions display,
-                                             out int freeRdpPid, string? microphone = null)
+                                             out int freeRdpPid, string? microphone = null, uint? expectedSessionId = null,
+                                             ulong? expectedLogonId = null)
         {
             freeRdpPid = 0;
 
@@ -496,25 +612,30 @@ namespace OpenStreamMS.Core.Helpers
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
+                RedirectStandardInput = true,
+                StandardInputEncoding = new System.Text.UTF8Encoding(false),
                 RedirectStandardError = true,
                 WorkingDirectory = Path.GetDirectoryName(FreeRdpExe)!
             };
 
+            var arguments = new List<string>();
+
             // ── Conexion ──────────────────────────────────────────────────────────
-            psi.ArgumentList.Add($"/v:{address}");
-            psi.ArgumentList.Add($"/u:{user.Username}");
-            psi.ArgumentList.Add($"/d:{domain}");
-            psi.ArgumentList.Add($"/p:{user.Password}");
-            psi.ArgumentList.Add("/cert:ignore");
+            arguments.Add($"/v:{address}");
+            arguments.Add($"/u:{user.Username}");
+            arguments.Add($"/d:{domain}");
+            arguments.Add($"/p:{user.Password}");
+            arguments.Add("/cert:deny");
+            arguments.Add("/sec:nla");
 
             // ── Display ───────────────────────────────────────────────────────────
-            psi.ArgumentList.Add($"/w:{rdpWidth}");
-            psi.ArgumentList.Add($"/h:{rdpHeight}");
-            psi.ArgumentList.Add($"/bpp:{rdpColorDepth}");
+            arguments.Add($"/w:{rdpWidth}");
+            arguments.Add($"/h:{rdpHeight}");
+            arguments.Add($"/bpp:{rdpColorDepth}");
             // Escala del escritorio (DesktopScaleFactor de RDP): Windows la aplica a la sesion
             // como la de Configuracion > Pantalla. Con RemoteIdd la fija el driver (OsmsScalePercent).
             if (display.Scale != 100)
-                psi.ArgumentList.Add($"/scale-desktop:{display.Scale}");
+                arguments.Add($"/scale-desktop:{display.Scale}");
 
             // ── Codec ─────────────────────────────────────────────────────────────
             // NO usar /gfx ni /rfx. El cliente wfreerdp corre OCULTO en Session 0:
@@ -526,72 +647,69 @@ namespace OpenStreamMS.Core.Helpers
             // network:lan = desactiva throttle de ancho de banda (inofensivo, se queda).
             // No usar "modem" ni -wallpaper/-themes/-fonts: Sunshine captura esta misma
             // pantalla y el puesto se queda sin fondo, temas ni suavizado de fuentes.
-            psi.ArgumentList.Add("/network:lan");
+            arguments.Add("/network:lan");
 
             // ── Audio ─────────────────────────────────────────────────────────────
             // redirect: el audio de la sesión sale por "Remote Audio", donde lo captura Sunshine.
             // El backend fake confirma cada bloque al servidor y lo descarta: el host no lo oye
             // y no hace falta silenciar wfreerdp (mstsc sí, ver AudioSessionMuter).
-            psi.ArgumentList.Add("/audio-mode:redirect");
-            psi.ArgumentList.Add("/sound:sys:fake");
+            arguments.Add("/audio-mode:redirect");
+            arguments.Add("/sound:sys:fake");
             if (microphone is not null)
-                psi.ArgumentList.Add($"/microphone:sys:winmm,dev:{microphone}");
+                arguments.Add($"/microphone:sys:winmm,dev:{microphone}");
 
             // ── Misc ──────────────────────────────────────────────────────────────
             // +disable-output = cliente wfreerdp oculto en Session 0 no decodifica ni
             // pinta frames (nadie ve su ventana). Ahorra CPU/GPU del decode redundante;
             // Sunshine captura el escritorio directo via DDA, no depende del output RDP.
-            psi.ArgumentList.Add("+disable-output");
-            psi.ArgumentList.Add("/log-level:ERROR");
+            arguments.Add("+disable-output");
+            arguments.Add("/log-level:ERROR");
 
             Logger.Log($"[RDP] Iniciando FreeRDP " +
                        $"({rdpWidth}x{rdpHeight}, {rdpFrameRate} fps, {rdpColorDepth} bpp, escala {display.Scale} %, sin gfx)...");
 
+            // FreeRDP 3.x accepts one argument per line on stdin. Never place the
+            // password (or the full argument list) on the OS process command line.
+            string payload = BuildFreeRdpInput(arguments);
+            psi.ArgumentList.Add("/args-from:stdin");
             var proc = Process.Start(psi)
                 ?? throw new InvalidOperationException("[RDP] No se pudo iniciar wfreerdp.exe");
 
-            // Con /log-level:ERROR todo lo que llegue por stderr es un error real. Las últimas
-            // líneas van también en el mensaje de error: con el nivel de log por defecto (Error)
-            // los avisos no se guardan y sin ellas no hay forma de saber por qué cortó.
-            var outputTail = new Queue<string>();
-            void Keep(string line)
+            // Drain both streams without persisting child output: even an error in
+            // argument parsing may echo credentials. Exit codes remain diagnostic.
+            try
             {
-                // wfreerdp avisa siempre de que está obsoleto y de que /p es inseguro: ruido.
-                if (FreeRdpNoise.IsMatch(line)) return;
-                line = FreeRdpLinePrefix.Replace(line, "");
-                if (!string.IsNullOrEmpty(user.Password))
-                    line = line.Replace(user.Password, "<redacted>");
-                if (line.Length > 300) line = line[..300] + "…";
-                lock (outputTail)
-                {
-                    outputTail.Enqueue(line);
-                    while (outputTail.Count > 8) outputTail.Dequeue();
-                }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                proc.StandardInput.WriteAsync(payload.AsMemory(), timeout.Token)
+                    .WaitAsync(timeout.Token).GetAwaiter().GetResult();
+                proc.StandardInput.FlushAsync(timeout.Token)
+                    .WaitAsync(timeout.Token).GetAwaiter().GetResult();
+                proc.StandardInput.Close();
             }
-            proc.OutputDataReceived += (_, e) => { if (e.Data is not null) { Logger.Log($"[FreeRDP] {e.Data}"); Keep(e.Data); } };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) { Logger.Warning($"[FreeRDP] {e.Data}"); Keep(e.Data); } };
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
+            catch
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                proc.Dispose();
+                throw new InvalidOperationException("[RDP] Failed to send FreeRDP arguments over stdin.");
+            }
 
-            int newSession = WaitForSession(proc, user.Username);
+            int newSession = WaitForSession(proc, user, expectedSid, expectedSessionId, expectedLogonId);
 
             if (newSession < 0)
             {
                 if (proc.HasExited)
                 {
-                    // Sin timeout, WaitForExit espera a que se vacíen stdout y stderr.
-                    proc.WaitForExit();
-                    string output;
-                    lock (outputTail)
-                        output = outputTail.Count == 0
-                            ? " FreeRDP no escribio nada."
-                            : " Salida de FreeRDP: " + string.Join(" | ", outputTail.Where(l => l.Trim().Length > 0));
+                    int exitCode = proc.ExitCode;
+                    proc.Dispose();
                     throw new InvalidOperationException(
-                        $"[RDP] FreeRDP termino con ExitCode={proc.ExitCode} (0x{proc.ExitCode:X}) sin crear sesion " +
-                        $"para '{user.Username}'. {ExplainFreeRdpExit(proc.ExitCode, rdpWidth, rdpHeight)}{output}");
+                        $"[RDP] FreeRDP termino con ExitCode={exitCode} (0x{exitCode:X}) sin crear sesion " +
+                        $"para '{user.Username}'. {ExplainFreeRdpExit(exitCode, rdpWidth, rdpHeight)}");
                 }
 
                 try { proc.Kill(entireProcessTree: true); } catch { /* ignorar */ }
+                proc.Dispose();
                 throw new TimeoutException(
                     $"[RDP] Sesion para '{user.Username}' no aparecio tras 30 s. " +
                     "Verifica: (1) usuario y contraseña correctos, " +
@@ -603,6 +721,14 @@ namespace OpenStreamMS.Core.Helpers
             return (uint)newSession;
         }
 
+        internal static string BuildFreeRdpInput(IEnumerable<string> arguments)
+        {
+            var lines = arguments.ToArray();
+            if (lines.Any(arg => arg.IndexOfAny(['\r', '\n', '\0']) >= 0))
+                throw new ArgumentException("FreeRDP arguments cannot contain CR, LF or NUL.");
+            return string.Join("\n", lines) + "\n";
+        }
+
         // ── Creacion de sesion via mstsc ──────────────────────────────────────────
 
         /// <summary>
@@ -611,15 +737,15 @@ namespace OpenStreamMS.Core.Helpers
         /// por DXVA en el bloque de video de la GPU: el transporte RDP deja de
         /// costar CPU y termsrv puede componer a 60 fps incluso a 4K.
         /// <para>
-        /// Credenciales via cmdkey (TERMSRV/host en el almacen del usuario del
+        /// Credenciales via Credential Manager (TERMSRV/host en el almacen del usuario del
         /// servicio, borradas tras conectar). Ajustes via fichero .rdp temporal:
         /// authentication level 0 evita el dialogo de certificado (invisible en
         /// Session 0 → colgaria la conexion).
         /// </para>
         /// </summary>
-        static uint CreateSessionWithMstsc(StreamUserConfig user, string address, int rdpWidth, int rdpHeight,
+        static uint CreateSessionWithMstsc(StreamUserConfig user, SecurityIdentifier expectedSid, string address, int rdpWidth, int rdpHeight,
                                            int rdpFrameRate, int rdpColorDepth, RdpDisplayOptions display,
-                                           out int clientPid)
+                                           out int clientPid, uint? expectedSessionId = null, ulong? expectedLogonId = null)
         {
             clientPid = 0;
 
@@ -631,53 +757,54 @@ namespace OpenStreamMS.Core.Helpers
             ApplyGpuCapturePolicy();
             ApplyBetterRdpPolicy();
             ApplyAvcPolicy();
-            ApplyMstscClientPolicies();
+            EnsureMstscAuthenticationPolicy();
             ApplyDisplayRefreshRateRegistry(rdpFrameRate);
 
             string domain = NormalizeDomain(user.Domain);
             string principal = $@"{domain}\{user.Username}";
             string credTarget = $"TERMSRV/{LoopbackHost}";
 
-            RunCmdKey("/generic:" + credTarget, "/user:" + principal, "/pass:" + user.Password);
-
-            string rdpFile = Path.Combine(Path.GetTempPath(), $"osms_{user.Username}_{Guid.NewGuid():N}.rdp");
-
-            // screen mode id 1 (ventana) + desktopwidth/height explicitos: la resolucion
-            // del escritorio remoto no depende del "monitor" fantasma de Session 0.
-            // networkautodetect/bandwidthautodetect a 0 + connection type 6 (LAN):
-            // sin throttle por estimacion de ancho de banda en loopback.
-            // Sin redirecciones de dispositivos: evita el dialogo de publisher.
-            File.WriteAllLines(rdpFile, new[]
-            {
-                $"full address:s:{address}",
-                $"username:s:{principal}",
-                $"desktopwidth:i:{rdpWidth}",
-                $"desktopheight:i:{rdpHeight}",
-                $"session bpp:i:{rdpColorDepth}",
-                // Escala del escritorio (DesktopScaleFactor de RDP), como la de Configuracion > Pantalla.
-                $"desktopscalefactor:i:{display.Scale}",
-                "devicescalefactor:i:100",
-                "screen mode id:i:1",
-                "use multimon:i:0",
-                "authentication level:i:0",
-                "prompt for credentials:i:0",
-                "promptcredentialonce:i:0",
-                "enablecredsspsupport:i:1",
-                "audiomode:i:0",
-                "audiocapturemode:i:0",
-                "redirectclipboard:i:0",
-                "redirectprinters:i:0",
-                "redirectcomports:i:0",
-                "redirectsmartcards:i:0",
-                "networkautodetect:i:0",
-                "bandwidthautodetect:i:0",
-                "connection type:i:6",
-                "compression:i:0",
-                "smart sizing:i:0",
-            });
-
+            if (principal.IndexOfAny(['\r', '\n', '\0']) >= 0)
+                throw new ArgumentException("Invalid RDP principal.");
+            using var credential = RdpCredential.Create(credTarget, principal, user.Password);
+            string rdpFile = Path.Combine(Path.GetTempPath(), $"osms_{Guid.NewGuid():N}.rdp");
             try
             {
+
+                // screen mode id 1 (ventana) + desktopwidth/height explicitos: la resolucion
+                // del escritorio remoto no depende del "monitor" fantasma de Session 0.
+                // networkautodetect/bandwidthautodetect a 0 + connection type 6 (LAN):
+                // sin throttle por estimacion de ancho de banda en loopback.
+                // Sin redirecciones de dispositivos: evita el dialogo de publisher.
+                SecureFile.WriteAllText(rdpFile, string.Join(Environment.NewLine, new[]
+                {
+                    $"full address:s:{address}",
+                    $"username:s:{principal}",
+                    $"desktopwidth:i:{rdpWidth}",
+                    $"desktopheight:i:{rdpHeight}",
+                    $"session bpp:i:{rdpColorDepth}",
+                    // Escala del escritorio (DesktopScaleFactor de RDP), como la de Configuracion > Pantalla.
+                    $"desktopscalefactor:i:{display.Scale}",
+                    "devicescalefactor:i:100",
+                    "screen mode id:i:1",
+                    "use multimon:i:0",
+                    "authentication level:i:1",
+                    "prompt for credentials:i:0",
+                    "promptcredentialonce:i:0",
+                    "enablecredsspsupport:i:1",
+                    "audiomode:i:0",
+                    "audiocapturemode:i:0",
+                    "redirectclipboard:i:0",
+                    "redirectprinters:i:0",
+                    "redirectcomports:i:0",
+                    "redirectsmartcards:i:0",
+                    "networkautodetect:i:0",
+                    "bandwidthautodetect:i:0",
+                    "connection type:i:6",
+                    "compression:i:0",
+                    "smart sizing:i:0",
+                }) + Environment.NewLine);
+
                 var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "mstsc.exe"))
                 {
                     UseShellExecute = false,
@@ -691,7 +818,7 @@ namespace OpenStreamMS.Core.Helpers
                 var proc = Process.Start(psi)
                     ?? throw new InvalidOperationException("[RDP] No se pudo iniciar mstsc.exe");
 
-                int newSession = WaitForSession(proc, user.Username);
+                int newSession = WaitForSession(proc, user, expectedSid, expectedSessionId, expectedLogonId);
 
                 if (newSession < 0)
                 {
@@ -712,32 +839,8 @@ namespace OpenStreamMS.Core.Helpers
             }
             finally
             {
-                // Credencial y .rdp solo hacen falta durante el handshake.
-                RunCmdKey("/delete:" + credTarget);
+                // El using elimina la credencial al salir, incluso si falla la escritura del .rdp.
                 try { File.Delete(rdpFile); } catch { /* temp, no critico */ }
-            }
-        }
-
-        /// <summary>Ejecuta cmdkey.exe con los argumentos dados y espera a que termine.</summary>
-        static void RunCmdKey(params string[] args)
-        {
-            try
-            {
-                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmdkey.exe"))
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                foreach (var a in args) psi.ArgumentList.Add(a);
-
-                using var p = Process.Start(psi);
-                p?.WaitForExit(10_000);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[RDP] cmdkey {args.FirstOrDefault()} fallo: {ex.Message}");
             }
         }
 
@@ -748,7 +851,7 @@ namespace OpenStreamMS.Core.Helpers
         /// Devuelve -1 si FreeRDP murio o la sesion no aparecio (el llamador distingue
         /// ambos casos consultando proc.HasExited).
         /// </summary>
-        static int WaitForSession(Process proc, string username)
+        static int WaitForSession(Process proc, StreamUserConfig user, SecurityIdentifier expectedSid, uint? expectedSessionId, ulong? expectedLogonId)
         {
             for (int i = 0; i < 20; i++)
             {
@@ -764,9 +867,10 @@ namespace OpenStreamMS.Core.Helpers
 
                 // Solo volcamos el listado completo de sesiones en el primer intento
                 // y al entrar en modo ampliado — evita 20 bloques identicos en el log.
-                int newSession = FindSessionByUsername(username, rdpOnly: !relaxed,
+                int newSession = FindSessionByPrincipal(user, expectedSid, rdpOnly: !relaxed,
                                                        logSessions: i == 0 || i == 10,
-                                                       activeOnly: true);
+                                                       activeOnly: true, expectedSessionId: expectedSessionId,
+                                                       expectedLogonId: expectedLogonId);
 
                 if (newSession >= 0)
                 {
@@ -977,41 +1081,21 @@ namespace OpenStreamMS.Core.Helpers
             WriteRegistry(policies, "AVCHardwareEncodePreferred", 1, RegistryValueKind.DWord);
         }
 
-        /// <summary>
-        /// Suprime los dialogos que mstsc muestra antes de conectar y que en
-        /// Session 0 son invisibles (la conexion se queda colgada para siempre):
-        /// <para>
-        ///   AllowUnsignedFiles = 1  → sin aviso "publisher desconocido" para .rdp
-        ///                             sin firmar (GPO RD Connection Client). Se
-        ///                             escribe en HKLM y en el HKCU del usuario del
-        ///                             servicio (SYSTEM), que es quien lanza mstsc.
-        ///   AuthenticationLevelOverride = 0 → sin aviso de certificado no confiable
-        ///                             (cinturon extra ademas de authentication
-        ///                             level:i:0 en el .rdp).
-        /// </para>
-        /// </summary>
-        static void ApplyMstscClientPolicies()
+        // Do not override machine or service-account security policies. Older versions
+        // wrote AuthenticationLevelOverride=0; refuse to use mstsc until corrected.
+        static void EnsureMstscAuthenticationPolicy()
         {
             const string policies = @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
-            WriteRegistry(policies, "AllowUnsignedFiles", 1, RegistryValueKind.DWord);
-
-            try
-            {
-                using (var key = Registry.CurrentUser.CreateSubKey(
-                           @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"))
-                    key?.SetValue("AllowUnsignedFiles", 1, RegistryValueKind.DWord);
-
-                using (var key = Registry.CurrentUser.CreateSubKey(
-                           @"Software\Microsoft\Terminal Server Client"))
-                    key?.SetValue("AuthenticationLevelOverride", 0, RegistryValueKind.DWord);
-
-                Logger.Log("[RDP] Politicas de cliente mstsc aplicadas (sin dialogos pre-conexion).");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"[RDP] No se pudieron aplicar politicas HKCU de mstsc: {ex.Message}");
-            }
+            using var machine = Registry.LocalMachine.OpenSubKey(policies);
+            using var user = Registry.CurrentUser.OpenSubKey(policies);
+            using var client = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Terminal Server Client");
+            if (!RequiresServerAuthentication(machine?.GetValue("AuthenticationLevel")) ||
+                !RequiresServerAuthentication(user?.GetValue("AuthenticationLevel")) ||
+                !RequiresServerAuthentication(client?.GetValue("AuthenticationLevelOverride")))
+                throw new InvalidOperationException("[RDP] A client authentication policy conflicts with required server authentication. Review the effective Windows policy before using mstsc.");
         }
+
+        internal static bool RequiresServerAuthentication(object? value) => value is null or 1;
 
         /// <summary>
         /// Escribe DefaultSettings.VRefresh en TODOS los adaptadores de video detectados
@@ -1139,7 +1223,6 @@ namespace OpenStreamMS.Core.Helpers
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 
 public static class DisplayHelper
 {{
@@ -1282,12 +1365,23 @@ $dmVerify.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dmVerify)
         /// se cuela por el modo ampliado y se da por creada una sesion que el
         /// cliente nunca llego a conectar.
         /// </param>
-        static int FindSessionByUsername(string username, bool rdpOnly = true, bool logSessions = true,
-                                         bool activeOnly = false)
+        static int FindSessionByPrincipal(StreamUserConfig user, SecurityIdentifier expectedSid,
+                                          bool rdpOnly = true, bool logSessions = true,
+                                          bool activeOnly = false, uint? expectedSessionId = null, ulong? expectedLogonId = null) =>
+            SelectSession(EnumerateSessions(logSessions), user,
+                          id => ProcessInSession.HasSessionUserSid((uint)id, expectedSid, expectedLogonId), rdpOnly, activeOnly,
+                          expectedSessionId, WTSGetActiveConsoleSessionId());
+
+        internal static int SelectSession(IEnumerable<RdpSessionInfo> sessions, StreamUserConfig user,
+                                          Func<int, bool> verifyToken, bool rdpOnly = true, bool activeOnly = false,
+                                          uint? expectedSessionId = null, uint? consoleSessionId = null)
         {
-            foreach (var info in EnumerateSessions(logSessions))
+            foreach (var info in sessions)
             {
-                if (!string.Equals(info.Username, username, StringComparison.OrdinalIgnoreCase))
+                if (info.SessionId <= 0 || (uint)info.SessionId == consoleSessionId ||
+                    (expectedSessionId.HasValue && (uint)info.SessionId != expectedSessionId.Value) ||
+                    !SamePrincipal(info, user) ||
+                    info.WinStationName.Equals("Console", StringComparison.OrdinalIgnoreCase))
                     continue;
 
                 if (activeOnly && info.State != WtsActive)
@@ -1295,9 +1389,8 @@ $dmVerify.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dmVerify)
 
                 bool isRdp = info.Protocol == 2 ||
                              info.WinStationName.StartsWith("RDP", StringComparison.OrdinalIgnoreCase);
-                bool isConsole = info.WinStationName.Equals("Console", StringComparison.OrdinalIgnoreCase);
 
-                if (isRdp || (!rdpOnly && !isConsole))
+                if ((isRdp || !rdpOnly) && verifyToken(info.SessionId))
                     return info.SessionId;
             }
             return -1;
@@ -1534,11 +1627,25 @@ $dmVerify.dmSize = [System.Runtime.InteropServices.Marshal]::SizeOf($dmVerify)
             }
         }
 
-        static bool SamePrincipal(RdpSessionInfo session, StreamUserConfig user)
+        static SecurityIdentifier? ResolveExpectedSid(StreamUserConfig user)
+        {
+            if (string.IsNullOrWhiteSpace(user.Username)) return null;
+            try
+            {
+                return (SecurityIdentifier)new NTAccount(FormatPrincipal(user)).Translate(typeof(SecurityIdentifier));
+            }
+            catch (SystemException)
+            {
+                Logger.Warning("[RDP] Could not resolve the configured Windows principal to a SID.");
+                return null;
+            }
+        }
+
+        internal static bool SamePrincipal(RdpSessionInfo session, StreamUserConfig user)
         {
             if (!string.Equals(session.Username, user.Username, StringComparison.OrdinalIgnoreCase))
                 return false;
-            return string.IsNullOrWhiteSpace(NormalizeDomain(session.Domain)) ||
+            return !string.IsNullOrWhiteSpace(session.Domain) &&
                    string.Equals(NormalizeDomain(session.Domain),
                                  NormalizeDomain(user.Domain),
                                  StringComparison.OrdinalIgnoreCase);

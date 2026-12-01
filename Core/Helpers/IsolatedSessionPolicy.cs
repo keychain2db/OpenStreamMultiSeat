@@ -1,6 +1,5 @@
 using Microsoft.Win32;
 using OpenStreamMS.Services;
-using System.Security.Principal;
 
 namespace OpenStreamMS.Core.Helpers;
 
@@ -16,15 +15,23 @@ internal static class IsolatedSessionPolicy
 {
     private const string ExplorerPolicies = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
 
-    public static void Apply(string username, Guid sessionId, bool canShutdown)
+    public static void Apply(string username, RdpSessionCreator.RdpLogonBinding binding, Guid sessionId, bool canShutdown)
     {
         try
         {
-            var sid = new NTAccount(username).Translate(typeof(SecurityIdentifier)).Value;
-            using var key = Registry.Users.CreateSubKey($@"{sid}\{ExplorerPolicies}", writable: true)
-                ?? throw new InvalidOperationException("el registro del usuario no está cargado");
-            if (canShutdown) key.DeleteValue("NoClose", throwOnMissingValue: false);
-            else key.SetValue("NoClose", 1, RegistryValueKind.DWord);
+            var sid = IsolatedUserManager.RequireOwnedAccount(username);
+            if (!sid.Equals(binding.AccountSid))
+                throw new InvalidOperationException("The owned account does not match the retained logon.");
+            ProcessInSession.RunAsBoundSessionUser(binding, _ =>
+            {
+                using var hive = Registry.Users.OpenSubKey(sid.Value, writable: true)
+                    ?? throw new InvalidOperationException("The owned user hive is not loaded.");
+                using var key = hive.CreateSubKey(ExplorerPolicies, writable: true)
+                    ?? throw new InvalidOperationException("Cannot open the user policy key.");
+                if (canShutdown) key.DeleteValue("NoClose", throwOnMissingValue: false);
+                else key.SetValue("NoClose", 1, RegistryValueKind.DWord);
+                return true;
+            });
             Logger.Log($"[IsolatedUser] '{username}': apagar y reiniciar {(canShutdown ? "disponibles" : "quitados del menú (puesto exclusivo)")}.", sessionId);
         }
         catch (Exception ex)

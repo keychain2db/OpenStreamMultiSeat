@@ -1,70 +1,39 @@
-﻿# uninstall.ps1 — deshace install.ps1 paso a paso según el fichero de estado.
-# Uso (administrador):  .\uninstall.ps1 [-RestartTermService]
-param([switch] $RestartTermService)
-$ErrorActionPreference = 'Continue'
-
-# Sin esto, cada paso fallaba con acceso denegado y aun así se anunciaba como hecho.
+﻿# Qualification-only, conservative RDP-Tcp detach. The historical JSON journal
+# is untrusted diagnostic evidence, not authority for privileged operations.
+# This is intentionally not a complete removal of legacy provider installations.
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+param([Guid] $OriginalProtocol = [Guid]::Empty)
+$ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Hay que ejecutarlo como administrador.'
 }
-. (Join-Path $PSScriptRoot 'termservice.ps1')
-$state = Join-Path $env:ProgramData 'OpenStreamMS\remoteidd-install.json'
-if (-not (Test-Path $state)) { Write-Host 'No hay nada instalado.'; return }
-# El instalador lo ejecuta sin consola: lo que pase queda junto al log de install.ps1 -Package.
-Start-Transcript -Path (Join-Path $env:ProgramData 'OpenStreamMS\remoteidd-setup.log') -Append | Out-Null
-$s = Get-Content $state -Raw | ConvertFrom-Json
-$ws = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations'
-
-# Lo primero: devolver RDP-Tcp a su protocolo original, antes de quitar la DLL, para que el
-# RDP normal nunca apunte a una clase que ya no existe.
-if ($s.OriginalProtocol) {
-    $rdpTcp = "$ws\RDP-Tcp"
-    Set-ItemProperty $rdpTcp LoadableProtocol_Object $s.OriginalProtocol
-    Remove-ItemProperty $rdpTcp OsmsInnerProtocol_Object -ErrorAction SilentlyContinue
-    Remove-ItemProperty $rdpTcp OsmsRefreshHz -ErrorAction SilentlyContinue
-    Remove-ItemProperty $rdpTcp OsmsRemoteIddAllConnections -ErrorAction SilentlyContinue
-    # Modo de la última conexión (RdpSessionCreator.ApplyRemoteIddMode).
-    foreach ($v in 'OsmsSeatWidth', 'OsmsSeatHeight', 'OsmsScalePercent') {
-        Remove-ItemProperty $rdpTcp $v -ErrorAction SilentlyContinue
+if (-not [Environment]::Is64BitProcess) { throw 'Run this procedure in 64-bit PowerShell.' }
+$provider = [Guid]'8B0F3C51-2D7A-4F6E-A1C9-5E4D2B7F0A36'
+$rdpTcp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+$values = Get-ItemProperty -LiteralPath $rdpTcp
+$current = [Guid]::Empty
+$inner = [Guid]::Empty
+if (-not [Guid]::TryParse([string]$values.LoadableProtocol_Object, [ref]$current)) {
+    throw 'Cannot verify the current RDP-Tcp protocol.'
+}
+if ($current -eq $provider) {
+    if ($OriginalProtocol -eq [Guid]::Empty -or $OriginalProtocol -eq $provider -or
+        -not [Guid]::TryParse([string]$values.OsmsInnerProtocol_Object, [ref]$inner) -or
+        $inner -ne $OriginalProtocol) {
+        throw 'Supply the independently reviewed original protocol GUID, matching the current HKLM inner protocol. Do not derive authority from the legacy journal.'
     }
-    Write-Host "RDP-Tcp restaurado a $($s.OriginalProtocol)."
-}
-foreach ($t in @($s.DisabledTasks)) {
-    if (-not $t) { continue }
-    $path, $name = $t -split '\|', 2
-    Enable-ScheduledTask -TaskPath $path -TaskName $name -ErrorAction SilentlyContinue | Out-Null
-    Write-Host "Tarea reactivada: $path$name"
-}
-# TermService vuelve a su ServiceDll anterior (normalmente rdpwrap.dll de asmtron).
-if ($s.OriginalServiceDll) {
-    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters' ServiceDll $s.OriginalServiceDll -Type ExpandString
-    Write-Host "TermService: ServiceDll restaurado a $($s.OriginalServiceDll)."
-}
-# Instalaciones anteriores, con listener aparte.
-if ($s.WinStation -and (Test-Path "$ws\$($s.WinStation)")) {
-    Remove-Item -Recurse -Force "$ws\$($s.WinStation)"
-    Write-Host "Listener $($s.WinStation) eliminado."
-}
-if ($s.ProviderDir) {
-    $dll = Join-Path $s.ProviderDir 'OsmsRdsProvider.dll'
-    # Start-Process -Wait: regsvr32 es gráfico y PowerShell no lo esperaría.
-    if (Test-Path $dll) { Start-Process regsvr32.exe -ArgumentList "/s /u `"$dll`"" -Wait }
-}
-if ($RestartTermService) { Restart-TermService }
-# Con TermService reiniciado ya no están cargadas; si no, se quedan y se avisa.
-foreach ($path in @($s.ProviderDir) + @($s.TermWrapFiles)) {
-    if (-not $path) { continue }
-    Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue
-    if (Test-Path $path) { Write-Warning "TermService aún tiene cargado $path`: bórralo tras reiniciar." }
-}
-if ($s.DriverInf) { pnputil /delete-driver $s.DriverInf /uninstall /force | Out-Null; Write-Host "Driver $($s.DriverInf) eliminado." }
-if ($s.Thumbprint) {
-    foreach ($store in 'My', 'Root', 'TrustedPublisher') {
-        Get-ChildItem "Cert:\LocalMachine\$store\$($s.Thumbprint)" -ErrorAction SilentlyContinue | Remove-Item
+    if ($PSCmdlet.ShouldProcess('RDP-Tcp', 'Restore the explicitly reviewed inner protocol')) {
+        # Recheck both values before changing the fixed listener. Do not touch
+        # ServiceDll, scheduled tasks, other listeners or provider files.
+        $again = Get-ItemProperty -LiteralPath $rdpTcp
+        if ([string]$again.LoadableProtocol_Object -ne [string]$values.LoadableProtocol_Object -or
+            [string]$again.OsmsInnerProtocol_Object -ne [string]$values.OsmsInnerProtocol_Object) {
+            throw 'RDP-Tcp changed during review; no change made.'
+        }
+        Set-ItemProperty -LiteralPath $rdpTcp -Name LoadableProtocol_Object -Value $OriginalProtocol.ToString('B') -Type String
+        Write-Host 'RDP-Tcp protocol restored. Reboot from an independently accessible console before further cleanup.'
     }
-    Write-Host 'Certificado de test eliminado.'
+} else {
+    Write-Host 'RDP-Tcp does not currently select this provider. No registry change made.'
 }
-Remove-Item $state
-# Motivo que dejó OpenStreamMS si tuvo que quitar RemoteIdd de RDP-Tcp al arrancar.
-Remove-Item (Join-Path $env:ProgramData 'OpenStreamMS\remoteidd-off.json') -ErrorAction SilentlyContinue
-Write-Host 'Desinstalado. Si activaste testsigning solo para esto: bcdedit /set testsigning off'
+Write-Warning 'Partial detach only. Legacy ServiceDll, other listeners, COM registration, driver packages, certificates, files and rollback evidence are retained for reviewed manual removal. See Native/RemoteIdd/LEGACY-REMOVAL.md.'

@@ -1,0 +1,272 @@
+name: Validate source
+
+# Source/test and development installer validation only. No driver installation, signing or release.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  managed:
+    name: Windows managed tests (qualification=${{ matrix.qualification }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        qualification: ['false', 'true']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build and test
+        run: >-
+          dotnet test tests/OpenStreamMS.Tests/OpenStreamMS.Tests.csproj
+          --configuration Release -p:RestoreLockedMode=true -p:RemoteIddQualification=${{ matrix.qualification }}
+          --logger 'console;verbosity=normal' --logger 'trx;LogFileName=managed.trx'
+          --results-directory '${{ runner.temp }}/osms-managed-results'
+      - name: Retain managed test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: managed-tests-qualification-${{ matrix.qualification }}
+          path: '${{ runner.temp }}/osms-managed-results/managed.trx'
+          if-no-files-found: error
+          retention-days: 14
+
+  qualification-staging:
+    name: Windows non-privileged qualification staging
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Parse driver scripts and test staging with inert files
+        shell: powershell
+        run: ./tests/qualification-staging.ps1
+      - name: Test controller download retry and verification
+        shell: powershell
+        run: ./tests/controller-downloader-retry.ps1
+
+  portable-native-windows:
+    name: Windows standalone native contracts
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure portable contracts (no WDK)
+        run: cmake -S Native/RemoteIdd/test -B "${{ runner.temp }}/remoteidd-contracts" -A x64
+      - name: Build portable contracts
+        run: cmake --build "${{ runner.temp }}/remoteidd-contracts" --config Release
+      - name: Verify portable contract inventory
+        shell: pwsh
+        run: |
+          $inventory = ctest --test-dir "${{ runner.temp }}/remoteidd-contracts" -C Release --show-only=json-v1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $inventory | node tests/verify-osms-test-inventory.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run portable contracts
+        run: ctest --test-dir "${{ runner.temp }}/remoteidd-contracts" -C Release --output-on-failure --no-tests=error
+
+  native-windows:
+    name: Windows native build (dual=${{ matrix.dual }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        dual: ['0', '1']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compile unsigned driver and provider; run non-GPU tests
+        shell: cmd
+        env:
+          RIDD_SKIP_GPU_TESTS: '1'
+          RIDD_DUAL_MONITOR: ${{ matrix.dual }}
+        run: call Native\RemoteIdd\build.cmd "%RUNNER_TEMP%\remoteidd-unsigned"
+
+  apollo-companion:
+    name: Build pinned Apollo companion (UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-curl-winssl
+            mingw-w64-ucrt-x86_64-MinHook
+            mingw-w64-ucrt-x86_64-miniupnpc
+            mingw-w64-ucrt-x86_64-nsis
+            mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-nlohmann_json
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Record Apollo toolchain provenance
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain"
+          pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/msys2-packages.txt"
+          { gcc --version; cmake --version; ninja --version; node --version; } > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/tool-versions.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apollo-toolchain-provenance
+          path: ${{ runner.temp }}\apollo-toolchain\
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: keychain2db/Apollo
+          ref: 73f805cd03cefd30cfbdde4cf5932b46413ae845
+          path: apollo-source
+          fetch-depth: 0
+          submodules: recursive
+      - name: Verify Apollo source and recursive dependency pins
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          test "$(git -C apollo-source rev-parse HEAD)" = 73f805cd03cefd30cfbdde4cf5932b46413ae845
+          test "$(git -C apollo-source rev-parse HEAD^{tree})" = 76ef195d35feb59ad805a59afe1c7156702cacbe
+          git -C apollo-source merge-base --is-ancestor adc5c5a0bd80831ce495434bb16aee2cd4175fb8 HEAD
+          submodules="$(git -C apollo-source submodule status --recursive)"
+          printf '%s\n' "$submodules"
+          if printf '%s\n' "$submodules" | grep -Eq '^[-+U]'; then
+            echo 'Apollo has an uninitialized or mismatched recursive submodule.' >&2
+            exit 1
+          fi
+      - name: Configure and build pinned Apollo source
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S apollo-source -B apollo-build -G Ninja \
+            -DBUILD_TESTS=ON \
+            -DAPOLLO_REMOTEIDD=ON \
+            -DNPM_OFFLINE=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build apollo-build --parallel 4
+          # Hosted runners have no default audio endpoint; retain device-independent audio tests.
+          (cd apollo-build/tests && ./test_sunshine.exe '--gtest_filter=-Configurations/AudioTest.TestEncode*')
+          ctest --test-dir apollo-build/tests/remoteidd --output-on-failure --no-tests=error
+      - name: Create manifest-verified Apollo runtime payload
+        shell: powershell
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: >-
+          ./Core/Installer/Build-Apollo-Payload.ps1
+          -SourceRoot apollo-source
+          -BuildRoot apollo-build
+          -OutputRoot "${{ runner.temp }}\apollo-package"
+          -RuntimePrefix "$env:MSYS2_LOCATION\ucrt64"
+      - name: Verify Apollo package payload
+        run: node tests/verify-apollo-package.cjs "${{ runner.temp }}\apollo-package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apollo-pinned-runtime
+          path: |
+            ${{ runner.temp }}\apollo-package\
+            ${{ runner.temp }}\apollo-package.sha256
+          if-no-files-found: error
+          retention-days: 14
+  windows-installer:
+    name: Build and verify self-contained Windows x64 installer
+    needs: apollo-companion
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.404'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: apollo-pinned-runtime
+          path: ${{ runner.temp }}\apollo-artifact
+      - name: Verify and stage exact pinned Apollo artifact
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'apollo-artifact\apollo-package'
+          $manifest = Join-Path $root 'apollo-payload.json'
+          $expected = (Get-Content (Join-Path $env:RUNNER_TEMP 'apollo-artifact\apollo-package.sha256') -Raw).Trim()
+          & ./Core/Installer/Stage-Apollo.ps1 -ArtifactRoot $root -ManifestPath $manifest -ExpectedManifestSha256 $expected
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned Inno Setup compiler
+        shell: powershell
+        run: |
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $compiler)) { throw 'Pinned Inno Setup compiler is missing.' }
+          $signature = Get-AuthenticodeSignature $compiler
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') {
+            throw 'Inno Setup Authenticode signature verification failed.'
+          }
+      - name: Build self-contained OpenStreamMS installer
+        shell: cmd
+        env:
+          APP_VERSION: 2.0.${{ github.run_number }}
+        run: call Core\Installer\build-installer.bat
+      - name: Verify installer output
+        shell: powershell
+        run: |
+          $installer = "Core\dist\OpenStreamMS-Setup-2.0.${{ github.run_number }}.exe"
+          if (-not (Test-Path $installer -PathType Leaf)) { throw 'Self-contained x64 installer was not generated.' }
+          $item = Get-Item $installer
+          if ($item.Length -lt 50MB) { throw "Installer is unexpectedly small ($($item.Length) bytes)." }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "File: $installer; Bytes: $($item.Length); SHA256: $hash" | Tee-Object -FilePath "$env:RUNNER_TEMP\installer-evidence.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openstreamms-x64-development-installer
+          path: |
+            Core\dist\OpenStreamMS-Setup-2.0.${{ github.run_number }}.exe
+            ${{ runner.temp }}\installer-evidence.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  portable:
+    name: Portable source tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Localization preservation tests compare against a historical upstream commit.
+          fetch-depth: 0
+      - name: Dashboard and installer tests
+        run: node --test tests/*.test.cjs
+  portable-native:
+    name: Portable native contracts (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check native runner failure handling
+        run: bash tests/test-native-runner.sh
+      - name: Check paired runner orchestration
+        run: bash tests/test-paired-native-runner.sh
+      - name: Native contract tests with sanitizers
+        shell: bash
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: bash tests/run-native-contracts.sh

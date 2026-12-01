@@ -3,6 +3,7 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <Version>2.0.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -11,6 +12,15 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <DefaultItemExcludes>$(DefaultItemExcludes);Core/Installer/publish/**;Core/dist/**;Core/Installer/Recovery/**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <!-- A separate qualification build may exercise the admitted driver path.
+       Never publish an installer from it. Ordinary builds stay gated. -->
+  <PropertyGroup Condition="'$(RemoteIddQualification)' == 'true'">
+    <DefineConstants>$(DefineConstants);OSMS_REMOTEIDD_LAB</DefineConstants>
+  </PropertyGroup>
+  <Target Name="RejectRemoteIddQualificationPublish" BeforeTargets="ComputeFilesToPublish" Condition="'$(RemoteIddQualification)' == 'true'">
+    <Error Text="RemoteIdd qualification builds are not eligible for publishing." />
+  </Target>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
@@ -32,8 +42,7 @@
     <Compile Remove="tests\**" />
     <EmbeddedResource Remove="tests\**" />
     <None Remove="tests\**" />
-    <!-- Los .json de tests (fixtures y obj del proyecto de tests) no son contenido del servicio:
-         sin esto se copiaban a bin y, de ahí, cada compilación de los tests los anidaba otra vez. -->
+    <!-- Test fixtures and generated JSON must not be copied into service output. -->
     <Content Remove="tests\**" />
   </ItemGroup>
 
@@ -95,24 +104,28 @@
     <Copy SourceFiles="@(FreeRdpFiles)" DestinationFolder="$(OutputPath)FreeRDP\%(RecursiveDir)" SkipUnchangedFiles="true" />
   </Target>
 
-  <Target Name="CopySunshineFolder" AfterTargets="Build">
+  <!-- The source checkout has no streaming binary. A verified, staged Apollo payload is optional for source tests. -->
+  <Target Name="CopyApolloFolder" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\Apollo\apollo-payload.json')">
     <ItemGroup>
-      <SunshineFiles Include="$(MSBuildProjectDirectory)\Sunshine\**\*" />
+      <ApolloFiles Include="$(MSBuildProjectDirectory)\Apollo\**\*" />
     </ItemGroup>
-    <Copy SourceFiles="@(SunshineFiles)" DestinationFolder="$(OutputPath)Sunshine\%(RecursiveDir)" SkipUnchangedFiles="true" OverwriteReadOnlyFiles="true" />
+    <Copy SourceFiles="@(ApolloFiles)" DestinationFolder="$(OutputPath)Apollo\%(RecursiveDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="RequireApolloPayload" BeforeTargets="ComputeFilesToPublish">
+    <Error Condition="!Exists('$(MSBuildProjectDirectory)\Apollo\apollo-payload.json') Or !Exists('$(MSBuildProjectDirectory)\Apollo\sunshine.exe')" Text="Stage a verified Apollo source build using Core/Installer/Stage-Apollo.ps1 before publishing." />
   </Target>
 
   <!-- Los Copy*Folder de arriba solo copian a $(OutputPath); dotnet publish (instalador)
-       necesita también wwwroot, FreeRDP y Sunshine en $(PublishDir). -->
+       necesita también wwwroot, FreeRDP y Apollo en $(PublishDir). -->
   <Target Name="PublishExtraFolders" AfterTargets="Publish">
     <ItemGroup>
       <PublishWwwrootFiles Include="$(MSBuildProjectDirectory)\Core\wwwroot\**\*" />
       <PublishFreeRdpFiles Include="$(MSBuildProjectDirectory)\FreeRDP\**\*" />
-      <PublishSunshineFiles Include="$(MSBuildProjectDirectory)\Sunshine\**\*" />
+      <PublishApolloFiles Include="$(MSBuildProjectDirectory)\Apollo\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(PublishWwwrootFiles)" DestinationFolder="$(PublishDir)wwwroot\%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(PublishFreeRdpFiles)" DestinationFolder="$(PublishDir)FreeRDP\%(RecursiveDir)" SkipUnchangedFiles="true" />
-    <Copy SourceFiles="@(PublishSunshineFiles)" DestinationFolder="$(PublishDir)Sunshine\%(RecursiveDir)" SkipUnchangedFiles="true" OverwriteReadOnlyFiles="true" />
+    <Copy SourceFiles="@(PublishApolloFiles)" DestinationFolder="$(PublishDir)Apollo\%(RecursiveDir)" SkipUnchangedFiles="true" OverwriteReadOnlyFiles="true" />
   </Target>
 
 </Project>

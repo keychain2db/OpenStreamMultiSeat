@@ -52,6 +52,7 @@ namespace OpenStreamMS.Services.OpenStream
         public override Task StopAsync(CancellationToken cancellationToken)
         {
             _timer.Stop();
+            _sessionSvc.RevokeAllCaptureAdmissions();
             Logger.Log("[Service] Detenido.");
             return base.StopAsync(cancellationToken);
         }

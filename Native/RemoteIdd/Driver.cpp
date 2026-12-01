@@ -5,25 +5,31 @@
 // propio (equivalente a DuoRds.dll) este driver no llega a inicializarse. Ver README.md.
 //
 // Estructura basada en el sample oficial Windows-driver-samples/video/IndirectDisplay,
-// adaptada a sesión remota + entrega de frames por memoria compartida (SharedFrame.h).
+// adaptada a sesión remota + captura GPU nombrada del monitor primario.
 //
 // Mínima invasión: no escribe registro, no engancha nada de Windows. Todo lo que crea
-// (objetos con nombre, textura compartida) muere con el WUDFHost del driver. El único fichero
-// es el log de diagnóstico, y solo si install.ps1 lo ha creado.
+// (objetos con nombre, textura compartida) muere con el WUDFHost del driver.
 
 #include "Driver.h"
+#include "InstanceSession.h"
+#include "MonitorLayout.h"
+#include "CaptureAdmission.h"
 #include <atomic>
+#include <array>
 #include <cstdio>
+#include <cstdarg>
+#include <cstring>
 #include <new>
+#include <memory>
 #include <utility>
+#include <bcrypt.h>
+#include "CaptureTiming.h"
 
 using namespace Microsoft::WRL;
 namespace osms::ridd {
 
 // ------------------------------------------------------------------ util
-// Además de OutputDebugString, se añade a %ProgramData%\OpenStreamMS\remoteidd-driver.log si
-// existe: lo crea install.ps1 con escritura para LOCAL SERVICE (la cuenta del WUDFHost). Si no
-// existe, no se crea.
+// Driver diagnostics use the debugger output, not a shared filesystem path.
 static void Log(const wchar_t* fmt, ...)
 {
     wchar_t buf[256];
@@ -32,52 +38,6 @@ static void Log(const wchar_t* fmt, ...)
     _vsnwprintf_s(buf, _TRUNCATE, fmt, args);
     va_end(args);
     OutputDebugStringW(buf);
-
-    wchar_t path[MAX_PATH];
-    if (!ExpandEnvironmentStringsW(L"%ProgramData%\\OpenStreamMS\\remoteidd-driver.log", path, MAX_PATH))
-        return;
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t line[320];
-    int n = swprintf_s(line, L"%02u:%02u:%02u.%03u [%lu] %ls", t.wHour, t.wMinute, t.wSecond,
-                       t.wMilliseconds, GetCurrentProcessId(), buf);
-    char utf8[960];
-    int len = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, line, n, utf8, sizeof(utf8), nullptr, nullptr) : 0;
-    DWORD written = 0;
-    if (len > 0) WriteFile(f, utf8, static_cast<DWORD>(len), &written, nullptr);
-    CloseHandle(f);
-}
-
-// B2: sesión del puesto. El WUDFHost corre en la sesión 0, así que no sale del proceso. La
-// envía el proveedor con IOCTL_REMOTEIDD_SET_SESSION desde OnDriverLoad, pero Terminal
-// Services no siempre lo llama: por eso también se lee del id de instancia que pone
-// RemoteDisplayEnum (...&SessionId_0008, en decimal; ver SessionFromInstance). El IOCTL manda.
-// 0 = aún desconocida (la sesión 0 nunca es un puesto). Hay un WUDFHost por dispositivo
-// (ProcessSharingDisabled) y un dispositivo por sesión, así que basta con un global.
-static std::atomic<UINT32> g_seatSession{ 0 };
-
-// Slot y eventos de la sesión, vivos mientras viva el driver. Los SwapChainProcessor los crean
-// en el primer frame y los cierran al perder el swapchain; con el escritorio quieto puede no
-// haber frame, y Sunshine (que solo abre, nunca crea) no arrancaba ("no frame slot"). Este
-// publicador sin dispositivo D3D solo los mantiene abiertos con la versión puesta.
-static SRWLOCK g_sharedLock = SRWLOCK_INIT;
-static FramePublisher* g_sharedKeeper = nullptr;
-
-static void KeepSharedObjects(UINT32 session)
-{
-    AcquireSRWLockExclusive(&g_sharedLock);
-    if (!g_sharedKeeper)
-        g_sharedKeeper = new (std::nothrow) FramePublisher(nullptr, nullptr, 0);
-    if (g_sharedKeeper)
-    {
-        g_sharedKeeper->SetSession(session);
-        if (g_sharedKeeper->Prepare())
-            Log(L"RemoteIdd: objetos compartidos listos para la sesión %lu\n", session);
-    }
-    ReleaseSRWLockExclusive(&g_sharedLock);
 }
 
 // ------------------------------------------------------------------ modos (B3)
@@ -151,30 +111,51 @@ static const ModeDef* AllModes(UINT* count)
 }
 constexpr ModeDef kDefaultConfig = { 1920, 1080, 60 };
 
-// Modo del puesto: el que pide el cliente RDP (IOCTL v2) o kDefaultConfig. Si no está en
-// AllModes se añade al final de la lista. g_adapter/g_monitor permiten aplicarlo aunque el
-// IOCTL llegue con el monitor ya creado. Todo bajo g_modeLock.
-static SRWLOCK g_modeLock = SRWLOCK_INIT;
-static ModeDef g_seatMode = kDefaultConfig;
-// Escala de la pantalla en % (OsmsScalePercent): la que Windows aplica a la sesión.
-static UINT g_seatScale = 100;
-static IDDCX_ADAPTER g_adapter = nullptr;
-static IDDCX_MONITOR g_monitor = nullptr;
-// Si el último IddCxAdapterDisplayConfigUpdate salió bien. En Windows 10 falla con 0xD0000001
-// mientras la sesión no tiene lista su pantalla: lo reintentan ScheduleModeRetry y el IOCTL.
-static std::atomic<bool> g_modeApplied{ false };
-// Protege g_monitor mientras se usa en IddCx: EvtMonitorCleanup espera a que acabe un
-// ApplySeatMode en curso (lo puede estar haciendo el hilo de reintento).
-static SRWLOCK g_monitorLock = SRWLOCK_INIT;
-// Reintento del modo en segundo plano (ver ScheduleModeRetry).
-static HANDLE g_retryStop = nullptr;
-static std::atomic<bool> g_retryRunning{ false };
+// Each WDF device owns its seat state. WDF allocates zeroed context storage, so
+// construct the C++ state separately and destroy it with the device object.
+// The second monitor is a lab-only build option until the capture broker and
+// Windows lifecycle tests are ready. Do not change the normal driver's topology.
+#ifdef OSMS_REMOTEIDD_DUAL_MONITOR
+constexpr UINT kConfiguredMonitors = 2;
+#else
+constexpr UINT kConfiguredMonitors = 1;
+#endif
+
+struct MonitorState
+{
+    ModeDef Mode = kDefaultConfig;
+    UINT Scale = 100;
+    IDDCX_MONITOR Object = nullptr;
+};
+
+struct DeviceState
+{
+    SessionBinding Session;
+    std::atomic<uint32_t> PnpSession{0};
+    CaptureAdmissionState Admission;
+    SRWLOCK ModeLock = SRWLOCK_INIT;
+    SRWLOCK ConfigLock = SRWLOCK_INIT;
+    SubmittedMonitorLayout SubmittedLayout; // guarded by ConfigLock
+    std::array<MonitorState, kMonitorCapacity> Monitors;
+    CaptureMonitorTarget PrimaryTarget{};
+    LUID PrimaryRenderAdapter{}; // IddCx render GPU, not the OS display adapter.
+    NamedFramePublisher NamedChannel;
+    IDDCX_ADAPTER Adapter = nullptr;
+};
+
+static ModeDef ReadMonitorMode(DeviceState& state, UINT index)
+{
+    AcquireSRWLockShared(&state.ModeLock);
+    ModeDef mode = state.Monitors[index].Mode;
+    ReleaseSRWLockShared(&state.ModeLock);
+    return mode;
+}
 
 // Sesión y modo sin depender de OnDriverLoad: sesión del id de instancia; Hz, resolución y
 // escala de RDP-Tcp. OpenStreamMS los escribe antes de cada conexión (RdpSessionCreator.
 // ApplyRemoteIddMode) e install.ps1 deja unos Hz por defecto (RDP no transmite los Hz del
 // cliente). La resolución llega también por el IOCTL v2, pero tarde: ver kBaseModes.
-static void SeatFromDevice(WDFDEVICE device)
+static bool SeatFromDevice(WDFDEVICE device, DeviceState& state)
 {
     // DEVPKEY_Device_InstanceId, definido aquí para no depender de initguid/devpkey.h.
     static const DEVPROPKEY kInstanceId = {
@@ -184,17 +165,41 @@ static void SeatFromDevice(WDFDEVICE device)
     WDFMEMORY memory = nullptr;
     DEVPROPTYPE type = 0;
     if (NT_SUCCESS(WdfDeviceAllocAndQueryPropertyEx(device, &prop, NonPagedPoolNx, WDF_NO_OBJECT_ATTRIBUTES,
-                                                    &memory, &type)) && type == DEVPROP_TYPE_STRING)
+                                                    &memory, &type)))
     {
         size_t size = 0;
         auto* id = static_cast<const wchar_t*>(WdfMemoryGetBuffer(memory, &size));
-        const wchar_t* tag = wcsstr(id, L"&SessionId_");
-        ULONG session = tag ? wcstoul(tag + 11, nullptr, 10) : 0;
-        UINT32 expected = 0;
-        if (session != 0 && g_seatSession.compare_exchange_strong(expected, session))
+        uint32_t session = 0;
+        const size_t chars = size / sizeof(wchar_t);
+        // DEVPROP_TYPE_STRING is a single NUL-terminated string. Never scan beyond
+        // the property buffer, and reject malformed metadata rather than guessing.
+        if (type != DEVPROP_TYPE_STRING || !id || size % sizeof(wchar_t) || !chars ||
+            id[chars - 1] != L'\0' || std::wstring_view(id, chars - 1).find(L'\0') != std::wstring_view::npos)
         {
-            Log(L"RemoteIdd: sesión del puesto %lu (id de instancia)\n", session);
-            KeepSharedObjects(session);
+            WdfObjectDelete(memory);
+            return false;
+        }
+        const auto parsed = ParseInstanceSession(std::wstring_view(id, chars - 1), session);
+        if (parsed == InstanceSessionResult::Invalid)
+        {
+            Log(L"RemoteIdd: id de instancia de sesión no válido\n");
+            WdfObjectDelete(memory);
+            return false;
+        }
+        if (parsed == InstanceSessionResult::Valid)
+        {
+            auto result = state.Session.TryBind(session);
+            if (result == SessionBinding::Result::Rejected)
+            {
+                Log(L"RemoteIdd: sesión de instancia incompatible %lu\n", static_cast<ULONG>(session));
+                WdfObjectDelete(memory);
+                return false;
+            }
+            state.PnpSession.store(session);
+            if (result == SessionBinding::Result::Bound)
+            {
+                Log(L"RemoteIdd: sesión del puesto %lu (id de instancia)\n", static_cast<ULONG>(session));
+            }
         }
     }
     if (memory) WdfObjectDelete(memory);
@@ -209,28 +214,26 @@ static void SeatFromDevice(WDFDEVICE device)
     DWORD width = read(L"OsmsSeatWidth"), height = read(L"OsmsSeatHeight");
     DWORD scale = read(L"OsmsScalePercent");
 
-    AcquireSRWLockExclusive(&g_modeLock);
+    AcquireSRWLockExclusive(&state.ModeLock);
     if (hz >= kMinHz && hz <= kMaxHz)
-        g_seatMode.VSync = hz;
+        state.Monitors[0].Mode.VSync = hz;
     if (width >= 640 && width <= 7680 && height >= 360 && height <= 4320)
     {
-        g_seatMode.Width = width;
-        g_seatMode.Height = height;
+        state.Monitors[0].Mode.Width = width;
+        state.Monitors[0].Mode.Height = height;
     }
     if (scale >= 100 && scale <= 500)
-        g_seatScale = scale;
-    ModeDef seat = g_seatMode;
-    UINT seatScale = g_seatScale;
-    ReleaseSRWLockExclusive(&g_modeLock);
+        state.Monitors[0].Scale = scale;
+    ModeDef seat = state.Monitors[0].Mode;
+    UINT seatScale = state.Monitors[0].Scale;
+    ReleaseSRWLockExclusive(&state.ModeLock);
     Log(L"RemoteIdd: modo inicial %lux%lu@%lu, escala %u %%\n", seat.Width, seat.Height, seat.VSync, seatScale);
+    return true;
 }
 
 // Lista de modos (AllModes + el del puesto si falta). Devuelve cuántos y cuál es el preferido.
-static UINT BuildModes(ModeDef (&out)[kModeCount + 1], UINT* preferred)
+static UINT BuildModes(ModeDef seat, ModeDef (&out)[kModeCount + 1], UINT* preferred)
 {
-    AcquireSRWLockShared(&g_modeLock);
-    ModeDef seat = g_seatMode;
-    ReleaseSRWLockShared(&g_modeLock);
 
     UINT count = 0;
     const ModeDef* all = AllModes(&count);
@@ -280,98 +283,114 @@ static IDDCX_TARGET_MODE TargetMode(const ModeDef& m)
 
 // Lleva el modo del puesto a Windows: actualiza la lista de modos del monitor y fija la
 // resolución de la sesión. Sin monitor todavía no hace nada (lo hará EvtAdapterInitFinished).
-static NTSTATUS ApplySeatModeLocked();
-static NTSTATUS ApplySeatMode()
+// Serialize topology submissions without holding ModeLock across IddCx calls
+// (mode-query and cleanup callbacks also need ModeLock).
+struct ConfigGuard
 {
-    AcquireSRWLockShared(&g_monitorLock);
-    NTSTATUS st = ApplySeatModeLocked();
-    ReleaseSRWLockShared(&g_monitorLock);
-    return st;
-}
+    SRWLOCK& Lock;
+    explicit ConfigGuard(SRWLOCK& lock) : Lock(lock) { AcquireSRWLockExclusive(&Lock); }
+    ~ConfigGuard() { ReleaseSRWLockExclusive(&Lock); }
+    ConfigGuard(const ConfigGuard&) = delete;
+    ConfigGuard& operator=(const ConfigGuard&) = delete;
+};
 
-static NTSTATUS ApplySeatModeLocked()
+static NTSTATUS ApplySeatModeLocked(DeviceState& state)
 {
-    AcquireSRWLockShared(&g_modeLock);
-    IDDCX_ADAPTER adapter = g_adapter;
-    IDDCX_MONITOR monitor = g_monitor;
-    ModeDef seat = g_seatMode;
-    UINT scale = g_seatScale;
-    ReleaseSRWLockShared(&g_modeLock);
-    if (!adapter || !monitor) return STATUS_SUCCESS;
-
-    ModeDef modes[kModeCount + 1];
-    UINT preferred = 0;
-    UINT n = BuildModes(modes, &preferred);
-    IDDCX_TARGET_MODE targets[kModeCount + 1];
-    for (UINT i = 0; i < n; ++i) targets[i] = TargetMode(modes[i]);
-
-    IDARG_IN_UPDATEMODES um = {};
-    um.Reason = IDDCX_UPDATE_REASON_OTHER;
-    um.TargetModeCount = n;
-    um.pTargetModes = targets;
-    NTSTATUS st = IddCxMonitorUpdateModes(monitor, &um);
-    if (!NT_SUCCESS(st))
+    struct References
     {
-        Log(L"RemoteIdd: IddCxMonitorUpdateModes 0x%08X\n", st);
-        return st;
+        IDDCX_ADAPTER Adapter = nullptr;
+        IDDCX_MONITOR Monitors[kMonitorCapacity]{};
+        ~References()
+        {
+            for (auto monitor : Monitors)
+                if (monitor) WdfObjectDereference(reinterpret_cast<WDFOBJECT>(monitor));
+            if (Adapter) WdfObjectDereference(reinterpret_cast<WDFOBJECT>(Adapter));
+        }
+    } refs;
+    MonitorGeometry geometry[kMonitorCapacity]{};
+    AcquireSRWLockShared(&state.ModeLock);
+    if (state.Adapter)
+    {
+        refs.Adapter = state.Adapter;
+        WdfObjectReference(reinterpret_cast<WDFOBJECT>(refs.Adapter));
+        for (UINT i = 0; i < kConfiguredMonitors; ++i)
+        {
+            const auto& m = state.Monitors[i];
+            geometry[i] = { m.Mode.Width, m.Mode.Height, m.Mode.VSync, m.Scale };
+            refs.Monitors[i] = m.Object;
+            if (m.Object) WdfObjectReference(reinterpret_cast<WDFOBJECT>(m.Object));
+        }
     }
+    ReleaseSRWLockShared(&state.ModeLock);
+    // IOCTLs may arrive before monitor creation has completed.
+    if (!refs.Adapter) return STATUS_SUCCESS;
+    for (UINT i = 0; i < kConfiguredMonitors; ++i)
+        if (!refs.Monitors[i]) return STATUS_INVALID_DEVICE_STATE;
 
-    // En un IDD remoto la resolución de la sesión la fija el driver con este update.
-    IDDCX_DISPLAYCONFIGPATH path = {};
-    path.Size = sizeof(path);
-    path.MonitorObject = monitor;
-    path.Position = { 0, 0 };
-    path.Resolution = { seat.Width, seat.Height };
-    path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-    path.RefreshRate = { seat.VSync, 1 };
-    path.VSyncFreqDivider = 1;
-    path.MonitorScaleFactor = scale;
+    MonitorPlacement layout[kMonitorCapacity]{};
+    if (!BuildHorizontalLayout(geometry, kConfiguredMonitors, layout)) return STATUS_INVALID_PARAMETER;
+    if (state.SubmittedLayout.Matches(geometry, kConfiguredMonitors)) return STATUS_SUCCESS;
+    state.SubmittedLayout.Clear(); // any partial update must remain retryable
+    IDDCX_DISPLAYCONFIGPATH paths[kMonitorCapacity]{};
+    for (UINT i = 0; i < kConfiguredMonitors; ++i)
+    {
+        const auto& placement = layout[i];
+        const auto& m = placement.Geometry;
+        ModeDef modes[kModeCount + 1];
+        UINT preferred = 0;
+        UINT n = BuildModes({ m.Width, m.Height, m.RefreshHz }, modes, &preferred);
+        IDDCX_TARGET_MODE targets[kModeCount + 1];
+        for (UINT j = 0; j < n; ++j) targets[j] = TargetMode(modes[j]);
 
+        IDARG_IN_UPDATEMODES um = {};
+        um.Reason = IDDCX_UPDATE_REASON_OTHER;
+        um.TargetModeCount = n;
+        um.pTargetModes = targets;
+        NTSTATUS st = IddCxMonitorUpdateModes(refs.Monitors[i], &um);
+        if (!NT_SUCCESS(st))
+        {
+            Log(L"RemoteIdd: IddCxMonitorUpdateModes %u: 0x%08X\n", i, st);
+            return st;
+        }
+
+        auto& path = paths[i];
+        path.Size = sizeof(path);
+        path.MonitorObject = refs.Monitors[i];
+        path.Position = { placement.X, placement.Y };
+        path.Resolution = { m.Width, m.Height };
+        path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.RefreshRate = { m.RefreshHz, 1 };
+        path.VSyncFreqDivider = 1;
+        path.MonitorScaleFactor = m.Scale;
+    }
     IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE upd = {};
-    upd.PathCount = 1;
-    upd.pPaths = &path;
-    st = IddCxAdapterDisplayConfigUpdate(adapter, &upd);
-    g_modeApplied.store(NT_SUCCESS(st), std::memory_order_relaxed);
-    Log(L"RemoteIdd: modo %lux%lu@%lu, escala %u %% (0x%08X)\n", seat.Width, seat.Height, seat.VSync, scale, st);
+    upd.PathCount = kConfiguredMonitors;
+    upd.pPaths = paths;
+    NTSTATUS st = IddCxAdapterDisplayConfigUpdate(refs.Adapter, &upd);
+    if (NT_SUCCESS(st)) state.SubmittedLayout.Remember(geometry, kConfiguredMonitors);
+    Log(L"RemoteIdd: configuración de %u monitor(es) (0x%08X)\n", kConfiguredMonitors, st);
     return st;
 }
 
-// En Windows 10, IddCxAdapterDisplayConfigUpdate falla con 0xD0000001 (IddCx no puede mandar
-// SET_DISPLAY_CONFIGURATION al kernel) mientras la sesión remota aún no tiene lista su pantalla.
-// El RdpIdd de Windows 10 lo reintenta hasta 5 veces esperando 1, 2, 3 y 4 s; aquí igual, en un
-// hilo aparte para no bloquear a IddCx.
-static DWORD WINAPI ModeRetryThread(LPVOID)
+static NTSTATUS ApplySeatMode(DeviceState& state)
 {
-    for (DWORD attempt = 1; attempt <= 5; ++attempt)
-    {
-        if (WaitForSingleObject(g_retryStop, attempt * 1000) == WAIT_OBJECT_0) break;
-        if (g_modeApplied.load(std::memory_order_relaxed)) break;
-        if (NT_SUCCESS(ApplySeatMode())) break;
-    }
-    g_retryRunning.store(false, std::memory_order_relaxed);
-    return 0;
-}
-
-static void ScheduleModeRetry()
-{
-    bool expected = false;
-    if (!g_retryRunning.compare_exchange_strong(expected, true)) return;   // ya hay uno
-    if (!g_retryStop) g_retryStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    else ResetEvent(g_retryStop);
-    HANDLE thread = g_retryStop ? CreateThread(nullptr, 0, ModeRetryThread, nullptr, 0, nullptr) : nullptr;
-    if (thread) CloseHandle(thread);
-    else g_retryRunning.store(false, std::memory_order_relaxed);
+    ConfigGuard guard(state.ConfigLock);
+    return ApplySeatModeLocked(state);
 }
 
 // ============================================================ SwapChainProcessor
 SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN swapChain, ComPtr<ID3D11Device> device,
                                        ComPtr<ID3D11DeviceContext> context,
-                                       HANDLE newFrameEvent)
-    : m_swapChain(swapChain), m_device(device), m_newFrameEvent(newFrameEvent),
-      m_publisher(device, std::move(context), 0)
+                                       HANDLE newFrameEvent, DeviceState& owner, UINT32 connectorIndex)
+    : m_owner(owner), m_swapChain(swapChain), m_device(device), m_newFrameEvent(newFrameEvent)
 {
+    if (connectorIndex == 0)
+    {
+        m_named.emplace(device, std::move(context), owner.Admission, owner.NamedChannel);
+    }
     m_terminate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    m_thread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
+    if (m_terminate)
+        m_thread = CreateThread(nullptr, 0, ThreadProc, this, 0, nullptr);
 }
 
 SwapChainProcessor::~SwapChainProcessor()
@@ -397,6 +416,7 @@ void SwapChainProcessor::Run()
     // de adaptador de render...), al borrarlo IddCx llama a Unassign y vuelve a llamar a
     // Assign con un swapchain y un dispositivo nuevos. Reintentar sobre el viejo no sirve.
     Exit why = RunCore();
+    if (m_named) m_named->Invalidate();
     // Solo si lo perdemos nosotros: borrarlo hace que IddCx asigne otro. Con Exit::Terminate
     // nos para IddCx (Unassign o EvtMonitorCleanup al retirar el dispositivo) y es él quien lo
     // destruye; borrarlo aquí espera a IddCx mientras IddCx espera a este hilo. Sospecha del
@@ -421,38 +441,47 @@ SwapChainProcessor::Exit SwapChainProcessor::RunCore()
     if (FAILED(IddCxSwapChainSetDevice(m_swapChain, &setDevice)))
         return Exit::SwapChainLost;
 
-    HANDLE waits[] = { m_newFrameEvent, m_terminate };
+    // Give shutdown priority even if the surface event stays signaled.
+    HANDLE waits[] = { m_terminate, m_newFrameEvent };
+    CaptureInterval deviceCheck;
     for (;;)
     {
+        if (WaitForSingleObject(m_terminate, 0) == WAIT_OBJECT_0) return Exit::Terminate;
+        // Poll even when the desktop is idle, so a lost service lease invalidates the channel.
+        const auto captureMode = m_named ? m_named->Poll() : CaptureModeSnapshot{};
+        // CopyResource is void; a removed device can otherwise leave the last
+        // frame looking ready when the compositor is idle. Reuse IddCx's
+        // existing swapchain-loss recovery, not a new desktop or sibling reset.
+        if (deviceCheck.Due(GetTickCount64()) && FAILED(m_device->GetDeviceRemovedReason()))
+            return Exit::SwapChainLost;
         IDARG_OUT_RELEASEANDACQUIREBUFFER buffer = {};
         HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(m_swapChain, &buffer);
 
         if (hr == E_PENDING)
         {
+            // IddCx has no newer surface. Retry the latest admitted private
+            // frame without retaining any compositor buffer across calls.
+            if (m_named) m_named->RetryPending();
             // Sin frame nuevo: espera al evento o a terminar. Timeout defensivo 16 ms.
             DWORD w = WaitForMultipleObjects(ARRAYSIZE(waits), waits, FALSE, 16);
-            if (w == WAIT_OBJECT_0 + 1) return Exit::Terminate;
-            if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) return Exit::SwapChainLost;
+            if (w == WAIT_OBJECT_0) return Exit::Terminate;
+            if (w != WAIT_OBJECT_0 + 1 && w != WAIT_TIMEOUT) return Exit::SwapChainLost;
             continue;
         }
         if (FAILED(hr))
             return Exit::SwapChainLost;     // DXGI_ERROR_ACCESS_LOST incluido
 
-        // ---- Hay un frame nuevo en buffer.MetaData.pSurface ----
-        const auto& md = buffer.MetaData;
-        if (md.pSurface && !md.HwProtectedSurface)    // contenido protegido: no se copia
+        // Every monitor remains a native IddCx display. Only the primary
+        // exports pixels; the other swapchain consumes and acknowledges the
+        // compositor surface without copying it or opening a shared channel.
+        if (m_named)
         {
-            // Sin sesión no se publica: con nombres OsmsRidd0* dos puestos se pisarían.
-            UINT32 session = g_seatSession.load(std::memory_order_relaxed);
+            const auto& md = buffer.MetaData;
             ComPtr<ID3D11Texture2D> src;
-            if (session && SUCCEEDED(md.pSurface->QueryInterface(IID_PPV_ARGS(&src))))
-            {
-                m_publisher.SetSession(session);
-                auto r = m_publisher.Publish(src.Get(), md.PresentDisplayQPCTime);
-                // Una vez por swapchain: tras un cambio de escritorio (UAC) se ve si volvió.
-                if (r == FramePublisher::Result::Published && m_publisher.LastFrameId() == 1)
-                    Log(L"RemoteIdd: primer frame publicado (sesión %lu)\n", session);
-            }
+            if (md.pSurface && !md.HwProtectedSurface && m_owner.Session.Get() &&
+                SUCCEEDED(md.pSurface->QueryInterface(IID_PPV_ARGS(&src))))
+                m_named->Publish(src.Get(), md.PresentDisplayQPCTime, captureMode);
+            else m_named->Invalidate();
         }
 
         // Limitador por llegada: NO esperamos a que Sunshine termine; soltamos el buffer
@@ -465,24 +494,24 @@ SwapChainProcessor::Exit SwapChainProcessor::RunCore()
 }
 
 // ============================================================ IddCx: adaptador
-NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_FINISHED* args)
+static NTSTATUS ArriveMonitor(IDDCX_ADAPTER adapter, DeviceState& state, UINT index, IDDCX_MONITOR& result)
 {
-    Log(L"RemoteIdd: AdapterInitFinished 0x%08X\n", args->AdapterInitStatus);
-    if (!NT_SUCCESS(args->AdapterInitStatus)) return args->AdapterInitStatus;
-
-    auto* ac = WdfObjectGet_AdapterContext(adapter);
-
     // Sin EDID (descripción vacía): IddCx usará EvtMonitorGetDefaultModes.
     IDDCX_MONITOR_INFO info = {};
     info.Size = sizeof(info);
     info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
-    info.ConnectorIndex = 0;
+    info.ConnectorIndex = index;
     info.MonitorDescription.Size = sizeof(info.MonitorDescription);
     info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
     info.MonitorDescription.DataSize = 0;
     info.MonitorDescription.pData = nullptr;
-    // Container id fijo: el puesto es siempre el mismo "monitor" para Windows.
-    info.MonitorContainerId = { 0x6f1c2a4e, 0x8b3d, 0x4f5a, { 0x9e, 0x21, 0x7c, 0x44, 0xd0, 0x1b, 0x5a, 0x83 } };
+    // A qualification monitor has a unique identity for its actual arrival,
+    // not the same static container ID in every Windows session.
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&info.MonitorContainerId),
+                        sizeof(info.MonitorContainerId), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        return STATUS_UNSUCCESSFUL;
+    info.MonitorContainerId.Data3 = (info.MonitorContainerId.Data3 & 0x0fff) | 0x4000;
+    info.MonitorContainerId.Data4[0] = (info.MonitorContainerId.Data4[0] & 0x3f) | 0x80;
 
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, MonitorContext);
@@ -498,27 +527,105 @@ NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_IN
 
     auto* mc = WdfObjectGet_MonitorContext(mcOut.MonitorObject);
     mc->Monitor = mcOut.MonitorObject;
-    mc->Owner = ac;
+    mc->Owner = &state;
+    mc->ConnectorIndex = info.ConnectorIndex;
 
     IDARG_OUT_MONITORARRIVAL arrival = {};
     st = IddCxMonitorArrival(mcOut.MonitorObject, &arrival);
-    if (!NT_SUCCESS(st)) { Log(L"RemoteIdd: IddCxMonitorArrival 0x%08X\n", st); return st; }
+    if (!NT_SUCCESS(st))
+    {
+        Log(L"RemoteIdd: IddCxMonitorArrival 0x%08X\n", st);
+        WdfObjectDelete(reinterpret_cast<WDFOBJECT>(mcOut.MonitorObject));
+        return st;
+    }
 
-    AcquireSRWLockExclusive(&g_modeLock);
-    g_adapter = adapter;
-    g_monitor = mcOut.MonitorObject;
-    ReleaseSRWLockExclusive(&g_modeLock);
-
-    // Modo del cliente si el proveedor ya lo envió; si no, kDefaultConfig hasta el IOCTL.
-    // Un fallo aquí no debe hacer fallar la inicialización: IddCx mataría el WUDFHost
-    // (problema 8 de UMDF) y Terminal Services cortaría el puesto con 0x11. Se reintenta.
-    if (!NT_SUCCESS(ApplySeatMode())) ScheduleModeRetry();
+    // Only Apollo needs the OS-returned streaming target identity. Each native
+    // monitor still has its own container ID and Windows target.
+    if (index == 0)
+    {
+        AcquireSRWLockExclusive(&state.ModeLock);
+        state.PrimaryTarget = { kMonitorTargetVersion, 0, arrival.OsAdapterLuid.LowPart,
+            static_cast<uint32_t>(arrival.OsAdapterLuid.HighPart), arrival.OsTargetId, 0 };
+        static_assert(sizeof(info.MonitorContainerId) == sizeof(state.PrimaryTarget.Container));
+        std::memcpy(state.PrimaryTarget.Container, &info.MonitorContainerId, sizeof(info.MonitorContainerId));
+        ReleaseSRWLockExclusive(&state.ModeLock);
+    }
+    result = mcOut.MonitorObject;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EvtAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES*)
+NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_FINISHED* args)
 {
-    // Aceptamos la configuración de modos propuesta por el SO sin cambios.
+    Log(L"RemoteIdd: AdapterInitFinished 0x%08X\n", args->AdapterInitStatus);
+    if (!NT_SUCCESS(args->AdapterInitStatus)) return args->AdapterInitStatus;
+    auto* ac = WdfObjectGet_AdapterContext(adapter);
+    if (!ac->State) return STATUS_INVALID_DEVICE_STATE;
+    auto& state = *ac->State;
+
+    ConfigGuard guard(state.ConfigLock);
+    state.SubmittedLayout.Clear();
+    IDDCX_MONITOR arrived[kMonitorCapacity]{};
+    UINT count = 0;
+    NTSTATUS st = STATUS_SUCCESS;
+    for (; count < kConfiguredMonitors; ++count)
+    {
+        st = ArriveMonitor(adapter, state, count, arrived[count]);
+        if (!NT_SUCCESS(st)) break;
+    }
+    if (NT_SUCCESS(st))
+    {
+        AcquireSRWLockExclusive(&state.ModeLock);
+        state.Adapter = adapter;
+        for (UINT i = 0; i < count; ++i) state.Monitors[i].Object = arrived[i];
+        ReleaseSRWLockExclusive(&state.ModeLock);
+        st = ApplySeatModeLocked(state);
+    }
+    if (!NT_SUCCESS(st))
+    {
+        // Never expose a partially arrived topology as an initialized adapter.
+        AcquireSRWLockExclusive(&state.ModeLock);
+        state.Adapter = nullptr;
+        for (UINT i = 0; i < count; ++i)
+            state.Monitors[i].Object = nullptr;
+        state.PrimaryTarget = {};
+        state.PrimaryRenderAdapter = {};
+        ReleaseSRWLockExclusive(&state.ModeLock);
+        while (count)
+        {
+            NTSTATUS departure = IddCxMonitorDeparture(arrived[--count]);
+            if (!NT_SUCCESS(departure))
+                Log(L"RemoteIdd: rollback de monitor 0x%08X\n", departure);
+        }
+    }
+    return st;
+}
+
+NTSTATUS EvtAdapterCommitModes(IDDCX_ADAPTER adapter, const IDARG_IN_COMMITMODES* args)
+{
+    auto* ac = WdfObjectGet_AdapterContext(adapter);
+    if (!ac->State || !args || args->PathCount > kConfiguredMonitors ||
+        (args->PathCount && !args->pPaths)) return STATUS_INVALID_PARAMETER;
+    CommittedCaptureMode modes[kMonitorCapacity]{};
+    uint32_t seen = 0, changed = 0;
+    for (UINT i = 0; i < args->PathCount; ++i)
+    {
+        const auto& path = args->pPaths[i];
+        if (path.Size < sizeof(IDDCX_PATH) || !path.MonitorObject) return STATUS_INVALID_PARAMETER;
+        const auto* mc = WdfObjectGet_MonitorContext(path.MonitorObject);
+        if (mc->Owner != ac->State || mc->Monitor != path.MonitorObject ||
+            mc->ConnectorIndex >= kConfiguredMonitors) return STATUS_INVALID_PARAMETER;
+        const auto bit = 1u << mc->ConnectorIndex;
+        if (seen & bit) return STATUS_INVALID_PARAMETER;
+        seen |= bit;
+        if (path.Flags & IDDCX_PATH_FLAGS_CHANGED) changed |= bit;
+        if (!(path.Flags & IDDCX_PATH_FLAGS_ACTIVE)) continue;
+        const auto& signal = path.TargetVideoSignalInfo;
+        if (!MakeCommittedCaptureMode(signal.activeSize.cx, signal.activeSize.cy,
+            signal.vSyncFreq.Numerator, signal.vSyncFreq.Denominator,
+            signal.AdditionalSignalInfo.vSyncFreqDivider, modes[mc->ConnectorIndex]))
+            return STATUS_INVALID_PARAMETER;
+    }
+    if (!ac->State->Admission.CommitMonitorModes(modes, changed)) return STATUS_INVALID_DEVICE_STATE;
     return STATUS_SUCCESS;
 }
 
@@ -529,7 +636,7 @@ NTSTATUS EvtParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* in,
     // No se entrega EDID, pero si el SO llegara a pedirlo se responde con la misma lista.
     ModeDef modes[kModeCount + 1];
     UINT preferred = 0;
-    UINT n = BuildModes(modes, &preferred);
+    UINT n = BuildModes(kDefaultConfig, modes, &preferred);
     out->MonitorModeBufferOutputCount = n;
     out->PreferredMonitorModeIdx = preferred;
     if (in->MonitorModeBufferInputCount < n)
@@ -540,12 +647,14 @@ NTSTATUS EvtParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* in,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EvtMonitorGetDefaultModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,
+NTSTATUS EvtMonitorGetDefaultModes(IDDCX_MONITOR monitor, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,
                                    IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out)
 {
     ModeDef modes[kModeCount + 1];
     UINT preferred = 0;
-    UINT n = BuildModes(modes, &preferred);
+    auto* mc = WdfObjectGet_MonitorContext(monitor);
+    if (!mc->Owner || mc->ConnectorIndex >= kConfiguredMonitors) return STATUS_INVALID_DEVICE_STATE;
+    UINT n = BuildModes(ReadMonitorMode(*mc->Owner, mc->ConnectorIndex), modes, &preferred);
     out->DefaultMonitorModeBufferOutputCount = n;
     out->PreferredMonitorModeIdx = preferred;
     if (in->DefaultMonitorModeBufferInputCount < n)
@@ -556,12 +665,14 @@ NTSTATUS EvtMonitorGetDefaultModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCR
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EvtMonitorQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* in,
+NTSTATUS EvtMonitorQueryTargetModes(IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARGETMODES* in,
                                     IDARG_OUT_QUERYTARGETMODES* out)
 {
     ModeDef modes[kModeCount + 1];
     UINT preferred = 0;
-    UINT n = BuildModes(modes, &preferred);
+    auto* mc = WdfObjectGet_MonitorContext(monitor);
+    if (!mc->Owner || mc->ConnectorIndex >= kConfiguredMonitors) return STATUS_INVALID_DEVICE_STATE;
+    UINT n = BuildModes(ReadMonitorMode(*mc->Owner, mc->ConnectorIndex), modes, &preferred);
     out->TargetModeBufferOutputCount = n;
     if (in->TargetModeBufferInputCount < n)
         return in->TargetModeBufferInputCount > 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
@@ -574,48 +685,55 @@ NTSTATUS EvtMonitorQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMOD
 NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* in)
 {
     auto* mc = WdfObjectGet_MonitorContext(monitor);
+    if (!mc->Owner || mc->ConnectorIndex >= kConfiguredMonitors) return STATUS_INVALID_DEVICE_STATE;
 
     // Abrimos el adaptador de render que indica IddCx y creamos el dispositivo D3D11.
-    // Un fallo aquí hace fallar la topología de la sesión ("Failed to apply topology" en el
-    // DispBroker de su dwm) y Windows retira la pantalla del puesto: se registra cada paso.
     ComPtr<IDXGIFactory5> factory;
-    HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
-    ComPtr<IDXGIAdapter1> adapter;
-    if (SUCCEEDED(hr)) hr = factory->EnumAdapterByLuid(in->RenderAdapterLuid, IID_PPV_ARGS(&adapter));
-    ComPtr<ID3D11Device> d3d; ComPtr<ID3D11DeviceContext> ctx;
-    if (SUCCEEDED(hr))
-        hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                               D3D11_SDK_VERSION, &d3d, nullptr, &ctx);
-    if (FAILED(hr))
-    {
-        Log(L"RemoteIdd: no se pudo usar el adaptador de render %08X:%08X (0x%08X)\n",
-            in->RenderAdapterLuid.HighPart, in->RenderAdapterLuid.LowPart, hr);
-        // Como el RdpIdd de Windows: se pide WARP como adaptador de render y Windows vuelve a
-        // asignar el swapchain con él.
-        ComPtr<IDXGIAdapter1> warp;
-        DXGI_ADAPTER_DESC1 desc = {};
-        if (factory && SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) &&
-            SUCCEEDED(warp->GetDesc1(&desc)) && mc->Owner && mc->Owner->Adapter &&
-            (desc.AdapterLuid.LowPart != in->RenderAdapterLuid.LowPart ||
-             desc.AdapterLuid.HighPart != in->RenderAdapterLuid.HighPart))
-        {
-            IDARG_IN_ADAPTERSETRENDERADAPTER render = {};
-            render.PreferredRenderAdapter = desc.AdapterLuid;
-            IddCxAdapterSetRenderAdapter(mc->Owner->Adapter, &render);
-            Log(L"RemoteIdd: se pide WARP (%08X:%08X) como adaptador de render\n",
-                desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-        }
-        return STATUS_UNSUCCESSFUL;
-    }
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return STATUS_UNSUCCESSFUL;
 
-    Log(L"RemoteIdd: swapchain asignado (adaptador %08X:%08X)\n",
-        in->RenderAdapterLuid.HighPart, in->RenderAdapterLuid.LowPart);
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapterByLuid(in->RenderAdapterLuid, IID_PPV_ARGS(&adapter))))
+        return STATUS_UNSUCCESSFUL;
+
+    ComPtr<ID3D11Device> d3d; ComPtr<ID3D11DeviceContext> ctx;
+    if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, &d3d, nullptr, &ctx)))
+        return STATUS_UNSUCCESSFUL;
+
+    Log(L"RemoteIdd: swapchain asignado\n");
     // A1: un solo procesador por monitor; Unassign o EvtMonitorCleanup lo liberan.
     delete mc->Processor;
+    auto& state = *mc->Owner;
+    // The previous worker is joined. Retire its channel before a new GPU can publish
+    // under an identity already delivered to Apollo; retain the desktop.
+    if (mc->ConnectorIndex == 0)
+    {
+        const auto renderBits = (uint64_t(static_cast<uint32_t>(in->RenderAdapterLuid.HighPart)) << 32) |
+                                in->RenderAdapterLuid.LowPart;
+        state.Admission.ObserveRenderAdapter(0, renderBits);
+        AcquireSRWLockExclusive(&state.ModeLock);
+        state.PrimaryRenderAdapter = in->RenderAdapterLuid;
+        ReleaseSRWLockExclusive(&state.ModeLock);
+    }
     mc->Processor = new (std::nothrow) SwapChainProcessor(
-        in->hSwapChain, d3d, ctx, in->hNextSurfaceAvailable);
-    return mc->Processor ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+        in->hSwapChain, d3d, ctx, in->hNextSurfaceAvailable, *mc->Owner, mc->ConnectorIndex);
+    if (!mc->Processor || !mc->Processor->Started())
+    {
+        delete mc->Processor;
+        mc->Processor = nullptr;
+        if (mc->ConnectorIndex == 0)
+        {
+            AcquireSRWLockExclusive(&state.ModeLock);
+            state.PrimaryRenderAdapter = {};
+            ReleaseSRWLockExclusive(&state.ModeLock);
+        }
+        Log(L"RemoteIdd: no se pudo iniciar el hilo del swapchain\n");
+        // A failed allocation/event/thread may be transient. We have not accepted
+        // ownership of the swapchain, so IddCx can create a replacement.
+        return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtMonitorUnassignSwapChain(IDDCX_MONITOR monitor)
@@ -624,6 +742,13 @@ NTSTATUS EvtMonitorUnassignSwapChain(IDDCX_MONITOR monitor)
     auto* mc = WdfObjectGet_MonitorContext(monitor);
     delete mc->Processor;
     mc->Processor = nullptr;
+    if (mc->Owner && mc->ConnectorIndex == 0)
+    {
+        auto& state = *mc->Owner;
+        AcquireSRWLockExclusive(&state.ModeLock);
+        state.PrimaryRenderAdapter = {};
+        ReleaseSRWLockExclusive(&state.ModeLock);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -633,12 +758,32 @@ void EvtMonitorCleanup(WDFOBJECT object)
     delete mc->Processor;
     mc->Processor = nullptr;
 
-    if (g_retryStop) SetEvent(g_retryStop);
-    AcquireSRWLockExclusive(&g_monitorLock);
-    AcquireSRWLockExclusive(&g_modeLock);
-    if (g_monitor == mc->Monitor) g_monitor = nullptr;
-    ReleaseSRWLockExclusive(&g_modeLock);
-    ReleaseSRWLockExclusive(&g_monitorLock);
+    if (!mc->Owner || mc->ConnectorIndex >= kConfiguredMonitors) return;
+    auto& state = *mc->Owner;
+    AcquireSRWLockExclusive(&state.ModeLock);
+    const bool arrived = state.Monitors[mc->ConnectorIndex].Object == mc->Monitor;
+    if (arrived)
+    {
+        state.Monitors[mc->ConnectorIndex].Object = nullptr;
+        if (mc->ConnectorIndex == 0)
+        {
+            state.PrimaryTarget = {};
+            state.PrimaryRenderAdapter = {};
+        }
+    }
+    ReleaseSRWLockExclusive(&state.ModeLock);
+    if (arrived)
+    {
+        state.Admission.RetireMonitor(mc->ConnectorIndex);
+        if (mc->ConnectorIndex == 0) state.NamedChannel.Close();
+    }
+}
+
+void EvtDeviceDestroy(WDFOBJECT object)
+{
+    auto* dc = WdfObjectGet_DeviceContext(object);
+    delete dc->State;
+    dc->State = nullptr;
 }
 
 // ============================================================ WDF: device add
@@ -668,11 +813,15 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit)
 
     WDF_OBJECT_ATTRIBUTES devAttr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttr, DeviceContext);
+    devAttr.EvtDestroyCallback = EvtDeviceDestroy;
 
     WDFDEVICE device = nullptr;
     st = WdfDeviceCreate(&deviceInit, &devAttr, &device);
     if (!NT_SUCCESS(st)) { Log(L"RemoteIdd: WdfDeviceCreate 0x%08X\n", st); return st; }
-    SeatFromDevice(device);
+    auto* dc = WdfObjectGet_DeviceContext(device);
+    dc->State = new (std::nothrow) DeviceState;
+    if (!dc->State) return STATUS_NO_MEMORY;
+    if (!SeatFromDevice(device, *dc->State)) return STATUS_ACCESS_DENIED;
 
     // Interfaz para que el proveedor encuentre el dispositivo por su id de instancia
     // (IWRdsWddmIddProps1) y le mande la sesión.
@@ -685,30 +834,143 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit)
     return st;
 }
 
-void EvtDeviceIoControl(WDFDEVICE, WDFREQUEST request, size_t, size_t inputLength, ULONG code)
+// Identify the actual requestor at SecurityIdentification only. Do not perform
+// privileged I/O while impersonating, and never authenticate using a PID or a
+// caller-supplied SID. The INF and client SQOS both limit impersonation.
+static void IdentifyCaptureRequestor(WDFREQUEST, PVOID context)
 {
-    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
-    bool modeChanged = false;
-    if (code != IOCTL_RDPIDD_COMMAND && code != IOCTL_REMOTEIDD_SET_SESSION)
-        Log(L"RemoteIdd: IOCTL 0x%08X desconocido (%zu bytes), rechazado\n", code, inputLength);
-    if (code == IOCTL_RDPIDD_COMMAND)
+    HANDLE token = nullptr;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) return;
+    alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size))
     {
-        // Windows 10: el servicio de gráficos de Terminal Services habla con el IDD de la sesión
-        // como con su RdpIdd (canal de órdenes en memoria compartida para mandar la imagen por
-        // RDP). El puesto no necesita esa imagen (Sunshine la toma de SharedFrame.h), pero un
-        // error aquí corta la sesión (0x12): se aceptan todas sin hacer nada.
-        const ULONG* in = nullptr;
-        size_t length = 0;
-        ULONG opcode = 0;
-        if (inputLength >= 3 * sizeof(ULONG) &&
-            NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, 3 * sizeof(ULONG),
-                                                     reinterpret_cast<PVOID*>(const_cast<ULONG**>(&in)), &length)))
-            opcode = in[2];
-        if (opcode != RDPIDD_OPCODE_FRAME_MARKER)
-            Log(L"RemoteIdd: orden 0x%X de Terminal Services (Windows 10), aceptada\n", opcode);
-        WdfRequestComplete(request, STATUS_SUCCESS);
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer);
+        *static_cast<bool*>(context) = IsWellKnownSid(user->User.Sid, WinLocalSystemSid) != FALSE;
+    }
+    CloseHandle(token);
+}
+
+static bool IsCaptureRequestorSystem(WDFREQUEST request)
+{
+    bool system = false;
+    return NT_SUCCESS(WdfRequestImpersonate(request, SecurityIdentification,
+                                            IdentifyCaptureRequestor, &system)) && system;
+}
+
+static void HandleCaptureRequest(DeviceState& state, WDFREQUEST request, size_t inputLength, ULONG code)
+{
+    if (!IsCaptureRequestorSystem(request))
+    { WdfRequestComplete(request, STATUS_ACCESS_DENIED); return; }
+    const uint32_t session = state.PnpSession.load();
+    // Never use the provider-supplied fallback session to admit capture.
+    if (!session || state.Session.Get() != session)
+    { WdfRequestComplete(request, STATUS_INVALID_DEVICE_STATE); return; }
+    if (code == IOCTL_REMOTEIDD_QUERY_CAPTURE && !inputLength)
+    {
+        uint32_t* out = nullptr;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, 6 * sizeof(uint32_t),
+                                                       reinterpret_cast<PVOID*>(&out), nullptr);
+        if (NT_SUCCESS(status))
+        {
+            const auto captureStatus = state.Admission.Status([] { return GetTickCount64(); }, kConfiguredMonitors);
+            out[0] = kCaptureStatusVersion; out[1] = session; out[2] = kConfiguredMonitors;
+            out[3] = captureStatus.Ready; out[4] = captureStatus.Retired;
+            out[5] = static_cast<uint32_t>(captureStatus.Phase);
+            WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, 6 * sizeof(uint32_t));
+        }
+        else WdfRequestComplete(request, status);
         return;
     }
+    if (code == IOCTL_REMOTEIDD_QUERY_MONITOR_TARGET && !inputLength)
+    {
+        constexpr uint32_t index = 0;
+        NTSTATUS status;
+        CaptureMonitorTarget target{};
+        const bool live = state.Admission.WithMonitor(index, [] { return GetTickCount64(); }, [&](const CaptureAdmission& grant) {
+            if (!state.Admission.MonitorReady(index)) return false;
+            AcquireSRWLockShared(&state.ModeLock);
+            const auto& monitor = state.Monitors[index];
+            if (monitor.Object)
+            {
+                target = state.PrimaryTarget;
+                target.RenderLow = state.PrimaryRenderAdapter.LowPart;
+                target.RenderHigh = static_cast<uint32_t>(state.PrimaryRenderAdapter.HighPart);
+            }
+            ReleaseSRWLockShared(&state.ModeLock);
+            return ValidMonitorTarget(target, index, grant.MonitorCount);
+        });
+        if (!live) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_STATE); return; }
+        CaptureMonitorTarget* output = nullptr;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(target), reinterpret_cast<PVOID*>(&output), nullptr);
+        if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
+        *output = target;
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(target));
+        return;
+    }
+    if (code == IOCTL_REMOTEIDD_ADMIT_CAPTURE && inputLength == sizeof(CaptureAdmission))
+    {
+        CaptureAdmission* grant = nullptr;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(CaptureAdmission),
+                                                       reinterpret_cast<PVOID*>(&grant), nullptr);
+        if (NT_SUCCESS(status) && !state.Admission.RenewNow(*grant, session, kConfiguredMonitors, [] { return GetTickCount64(); }))
+            status = STATUS_ACCESS_DENIED;
+        WdfRequestComplete(request, status);
+        return;
+    }
+    if (code == IOCTL_REMOTEIDD_REPLACE_CHANNEL && inputLength == sizeof(CaptureChannelReplacement))
+    {
+        CaptureChannelReplacement* replacement = nullptr;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(CaptureChannelReplacement),
+                                                       reinterpret_cast<PVOID*>(&replacement), nullptr);
+        if (NT_SUCCESS(status))
+        {
+            const bool replaced = state.Admission.ReplaceChannel(*replacement, [] { return GetTickCount64(); },
+                [&](uint32_t index, uint64_t adapter) {
+                    // Same lock order as the authenticated target query. Do not
+                    // grant a departed monitor or a stale swapchain identity.
+                    AcquireSRWLockShared(&state.ModeLock);
+                    const auto& monitor = state.Monitors[index];
+                    const uint64_t render = (uint64_t(static_cast<uint32_t>(state.PrimaryRenderAdapter.HighPart)) << 32) |
+                                            state.PrimaryRenderAdapter.LowPart;
+                    auto target = state.PrimaryTarget;
+                    target.RenderLow = state.PrimaryRenderAdapter.LowPart;
+                    target.RenderHigh = static_cast<uint32_t>(state.PrimaryRenderAdapter.HighPart);
+                    const bool available = monitor.Object && render == adapter && ValidMonitorTarget(target, index, kConfiguredMonitors);
+                    ReleaseSRWLockShared(&state.ModeLock);
+                    return available;
+                });
+            if (!replaced) status = STATUS_ACCESS_DENIED;
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
+    if (code == IOCTL_REMOTEIDD_REVOKE_CAPTURE && inputLength == sizeof(CaptureAdmission))
+    {
+        CaptureAdmission* expected = nullptr;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(CaptureAdmission),
+                                                       reinterpret_cast<PVOID*>(&expected), nullptr);
+        if (NT_SUCCESS(status) && !state.Admission.Revoke(*expected)) status = STATUS_ACCESS_DENIED;
+        WdfRequestComplete(request, status);
+        return;
+    }
+    WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+}
+
+
+void EvtDeviceIoControl(WDFDEVICE device, WDFREQUEST request, size_t, size_t inputLength, ULONG code)
+{
+    auto* dc = WdfObjectGet_DeviceContext(device);
+    if (!dc->State) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_STATE); return; }
+    auto& state = *dc->State;
+    if (code == IOCTL_REMOTEIDD_QUERY_CAPTURE || code == IOCTL_REMOTEIDD_ADMIT_CAPTURE ||
+        code == IOCTL_REMOTEIDD_REVOKE_CAPTURE || code == IOCTL_REMOTEIDD_QUERY_MONITOR_TARGET ||
+        code == IOCTL_REMOTEIDD_REPLACE_CHANNEL)
+    {
+        HandleCaptureRequest(state, request, inputLength, code);
+        return;
+    }
+    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
     if (code == IOCTL_REMOTEIDD_SET_SESSION)
     {
         REMOTEIDD_SET_SESSION* in = nullptr;
@@ -717,40 +979,41 @@ void EvtDeviceIoControl(WDFDEVICE, WDFREQUEST request, size_t, size_t inputLengt
         if (inputLength >= REMOTEIDD_SET_SESSION_V1_SIZE &&
             NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, REMOTEIDD_SET_SESSION_V1_SIZE,
                                                      reinterpret_cast<PVOID*>(&in), &length)) &&
-            (in->Version == 1 || in->Version == 2) && in->SessionId != 0)
+            (in->Version == 1 || (in->Version == 2 && inputLength >= sizeof(REMOTEIDD_SET_SESSION) &&
+                                  length >= sizeof(REMOTEIDD_SET_SESSION))) && in->SessionId != 0)
         {
-            g_seatSession.store(in->SessionId, std::memory_order_relaxed);
+            if (state.Session.TryBind(in->SessionId) == SessionBinding::Result::Rejected)
+            {
+                Log(L"RemoteIdd: intento de cambiar la sesión del dispositivo rechazado (%lu)\n", in->SessionId);
+                WdfRequestComplete(request, STATUS_ACCESS_DENIED);
+                return;
+            }
             Log(L"RemoteIdd: sesión del puesto %lu\n", in->SessionId);
-            KeepSharedObjects(in->SessionId);
 
             // v2: modo del cliente. Fuera de rango o 0 = se mantiene el valor actual.
             if (in->Version >= 2 && length >= sizeof(REMOTEIDD_SET_SESSION))
             {
-                AcquireSRWLockExclusive(&g_modeLock);
-                ModeDef before = g_seatMode;
+                AcquireSRWLockExclusive(&state.ModeLock);
                 if (in->Width >= 640 && in->Width <= 7680 && in->Height >= 480 && in->Height <= 4320)
                 {
-                    g_seatMode.Width = in->Width;
-                    g_seatMode.Height = in->Height;
+                    state.Monitors[0].Mode.Width = in->Width;
+                    state.Monitors[0].Mode.Height = in->Height;
                 }
                 if (in->RefreshHz >= kMinHz && in->RefreshHz <= kMaxHz)
-                    g_seatMode.VSync = in->RefreshHz;
-                modeChanged = !SameMode(before, g_seatMode);
-                ReleaseSRWLockExclusive(&g_modeLock);
+                    state.Monitors[0].Mode.VSync = in->RefreshHz;
+                ReleaseSRWLockExclusive(&state.ModeLock);
             }
             st = STATUS_SUCCESS;
         }
     }
     WdfRequestComplete(request, st);
-    // Solo si el modo cambia o aún no se pudo aplicar: OpenStreamMS deja el modo en el registro
-    // antes de conectar, así que lo normal es que el monitor ya lo tenga.
-    if (NT_SUCCESS(st) && (modeChanged || !g_modeApplied.load(std::memory_order_relaxed)))
-        if (!NT_SUCCESS(ApplySeatMode())) ScheduleModeRetry();
+    if (NT_SUCCESS(st)) ApplySeatMode(state);
 }
 
 NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE)
 {
     auto* dc = WdfObjectGet_DeviceContext(device);
+    if (!dc->State) return STATUS_INVALID_DEVICE_STATE;
     if (dc->Adapter) return STATUS_SUCCESS;     // ya creado en un D0Entry anterior
     Log(L"RemoteIdd: D0Entry, creando el adaptador\n");
 
@@ -771,7 +1034,7 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE)
                  IDDCX_ADAPTER_FLAGS_REMOTE_SESSION_DRIVER   // es un driver de sesión remota
                | IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE);     // obligatorio en IDD remotos
 
-    caps.MaxMonitorsSupported = 1;
+    caps.MaxMonitorsSupported = kConfiguredMonitors;
     caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
     caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
     // NETWORK_OTHER (9) está en iddcx.h 1.4, pero el IddCx de Windows 11 26100 lo rechaza en
@@ -804,7 +1067,7 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE)
     }
 
     auto* ac = WdfObjectGet_AdapterContext(initOut.AdapterObject);
-    ac->Adapter = initOut.AdapterObject;
+    ac->State = dc->State;
     dc->Adapter = initOut.AdapterObject;
     return STATUS_SUCCESS;
 }

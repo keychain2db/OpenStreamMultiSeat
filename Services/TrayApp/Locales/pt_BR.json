@@ -19,9 +19,6 @@
   "state.Error": "Rato",
   "pair.title": "Solicitação de pareamento",
   "pair.body": "{0} deseja emparelhar com '{1}'. Clique para entrar no PIN.",
-  "pair.tvNamed": "A TV {0}",
-  "pair.tvAt": "Uma TV em {0}",
   "pair.deviceAt": "Um dispositivo em {0}",
-  "pair.tv": "Uma TV com Moonlight WebRTC",
   "pair.device": "Um dispositivo Moonlight\nServiço"
 }

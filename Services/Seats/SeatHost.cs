@@ -89,6 +89,7 @@ internal sealed class ActiveSeatHost
 
     private volatile bool _stopping;
     private Thread? _thread;
+    private SeatChannel? _channel;
     private readonly ManualResetEventSlim _exitEvent = new(false);
 
     // D3D11 & DXGI
@@ -108,7 +109,7 @@ internal sealed class ActiveSeatHost
 
     // Cursor state
     private int _curX, _curY;
-    private bool _curVisible;
+    private volatile bool _curVisible;
 
     public ActiveSeatHost(
         Guid seatId,
@@ -143,7 +144,8 @@ internal sealed class ActiveSeatHost
         {
             Native.PostMessage(_hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
         }
-        _exitEvent.Set();
+        // Interrupt a blocked receive; only the presenter thread signals actual exit.
+        try { Volatile.Read(ref _channel)?.Dispose(); } catch { }
     }
 
     public void WaitForExit() => _exitEvent.Wait();
@@ -168,8 +170,11 @@ internal sealed class ActiveSeatHost
 
         using (channel)
         {
+            Thread? receiveThread = null;
+            Volatile.Write(ref _channel, channel);
             try
             {
+                if (_stopping) return;
                 // 1. Enviar PID al servicio
                 channel.SendJson(new JsonObject
                 {
@@ -178,7 +183,7 @@ internal sealed class ActiveSeatHost
                 });
 
                 // 2. Esperar mensaje "init" con los handles duplicados y configuración
-                var initMsg = channel.Receive();
+                var initMsg = channel.Receive(SeatChannel.ControlHeader);
                 if (initMsg is null || initMsg.Value.Type != SeatMsg.Json)
                 {
                     Logger.Error("[SeatHost] No se recibió el mensaje de inicialización.");
@@ -186,6 +191,9 @@ internal sealed class ActiveSeatHost
                 }
 
                 var initJson = SeatChannel.ParseJson(initMsg.Value.Data);
+                if (initJson["op"]?.GetValue<string>() != "init") throw new InvalidDataException("Invalid presenter initialization.");
+                using var handles = ReceivedTextureRing.Parse(initJson["handles"]);
+                var initialTransfer = TextureTransferAck.ReadId(initJson);
                 int width = initJson["width"]?.GetValue<int>() ?? 1920;
                 int height = initJson["height"]?.GetValue<int>() ?? 1080;
                 uint luidLow = initJson["luidLow"]?.GetValue<uint>() ?? 0;
@@ -218,13 +226,6 @@ internal sealed class ActiveSeatHost
                 if (initJson["blank"] is JsonArray blank)
                     _blankAreas = blank.Select(b => Enum.Parse<SeatScreenArea>(b!.GetValue<string>())).ToList();
 
-                var handles = initJson["handles"]?.AsArray().Select(h => h!.GetValue<long>()).ToArray() ?? [];
-                if (handles.Length == 0)
-                {
-                    Logger.Error("[SeatHost] El mensaje de inicialización no contiene handles de textura.");
-                    return;
-                }
-
                 // 3. Ubicar el monitor en la topología de la consola. Antes, llevarlo a la esquina
                 //    del primario: si ya estaba en el escritorio al encender el puesto (extendido a
                 //    mano o de un puesto anterior), Activate no lo coloca y puede tocar al primario
@@ -247,20 +248,20 @@ internal sealed class ActiveSeatHost
                 for (uint i = 0; factory.EnumAdapters1(i, out var ad).Success; i++)
                 {
                     var l = ad.Description1.Luid;
-                    if (l.LowPart == luidLow && l.HighPart == luidHigh)
+                    if (HandleBroker.MatchesAdapter(luidLow, luidHigh, l.LowPart, l.HighPart))
                     {
                         adapter = ad;
                         break;
                     }
+                    ad.Dispose();
                 }
                 if (adapter is null)
-                {
-                    factory.EnumAdapters1(0, out adapter);
-                }
+                    throw new InvalidOperationException("The announced presentation render adapter is unavailable.");
 
-                D3D11.D3D11CreateDevice(
-                    adapter!, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
-                    [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out _dev, out _ctx).CheckError();
+                using (adapter)
+                    D3D11.D3D11CreateDevice(
+                        adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+                        [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out _dev, out _ctx).CheckError();
 
                 // 7. Crear SwapChain para _hwnd con FlipDiscard. El back buffer tiene el tamaño de
                 //    la sesión (CopyResource exige tamaños idénticos y si no, no copia nada: pantalla
@@ -286,14 +287,8 @@ internal sealed class ActiveSeatHost
 
                 // 8. Abrir las texturas compartidas recibidas
                 using var dev1 = _dev!.QueryInterface<ID3D11Device1>();
-                _sharedTextures = new ID3D11Texture2D[handles.Length];
-                _keyedMutexes = new IDXGIKeyedMutex[handles.Length];
-
-                for (int i = 0; i < handles.Length; i++)
-                {
-                    _sharedTextures[i] = dev1.OpenSharedResource1<ID3D11Texture2D>(new IntPtr(handles[i]));
-                    _keyedMutexes[i] = _sharedTextures[i].QueryInterface<IDXGIKeyedMutex>();
-                }
+                OpenTextureRing(dev1, handles, width, height);
+                handles.Dispose(); // OpenSharedResource1 retains its own resource reference.
 
                 // Copia local del último fotograma: permite repintar el cursor sin fotograma nuevo
                 // y devolver la textura compartida al agente en cuanto se ha copiado.
@@ -311,7 +306,12 @@ internal sealed class ActiveSeatHost
                 InitAudio();
 
                 // 11. Hilo receptor de mensajes del canal (frames, audio, cursor)
-                var receiveThread = new Thread(() => ReceiveLoop(channel))
+                receiveThread = new Thread(() =>
+                {
+                    try { ReceiveLoop(channel, width, height); }
+                    catch (Exception ex) { Logger.Warning($"[SeatHost] Receive failed: {ex.Message}"); }
+                    finally { _stopping = true; _wake.Set(); }
+                })
                 {
                     IsBackground = true,
                     Name = $"SeatHost_Receive_{_seatId:N}",
@@ -319,9 +319,16 @@ internal sealed class ActiveSeatHost
                 };
                 receiveThread.Start();
 
-                // 12. Teclado y ratón del puesto: Raw Input compartido por todos los puestos del proceso.
-                SeatInputRouter.Register(_seatId, _devices, channel);
-                _inputChannel = channel;
+                // Complete required graphics and raw-input setup before ACK.
+                // Publish the route only after writing the ACK, otherwise a
+                // Raw Input packet could precede the startup handshake.
+                using (SeatInputRouter.Prepare())
+                {
+                    if (_stopping) return;
+                    channel.SendControlJson(TextureTransferAck.Opened(initialTransfer));
+                    SeatInputRouter.Register(_seatId, _devices, channel);
+                    _inputChannel = channel;
+                }
 
                 // 13. Bucle principal de presentación y bombeo de mensajes de Windows
                 Logger.Log($"[SeatHost] Presentador activo ({width}x{height} → {monW}x{monH}) y enrutando periféricos.");
@@ -382,40 +389,46 @@ internal sealed class ActiveSeatHost
 
                     // La sesión del puesto se reinicia (HUD): el logo hasta que vuelva, y luego las
                     // texturas de su agente nuevo, sin cerrar la ventana.
-                    bool forcePresent = false;
-                    if (Interlocked.Exchange(ref _pendingHandles, null) is { } newHandles)
+                    // Snapshot the pending ring and frame identity together,
+                    // after the present wait. The receiver can publish again
+                    // while we open textures, but that frame stays queued for
+                    // the next iteration and cannot index the previous ring.
+                    lock (_frameGate)
+                        if (_pendingHandles is null && _pendingWaiting is null &&
+                            _frameSeq == lastSeq && !(_cursorSeq != lastCursor && haveFrame)) continue;
+                    Native.WaitForSingleObject(waitable, 100);
+                    ReceivedTextureRing? newHandles;
+                    byte[]? waiting;
+                    int seq, frameIdx;
+                    Guid transferId;
+                    long frameQpc;
+                    lock (_frameGate)
                     {
-                        foreach (var km in _keyedMutexes) try { km.Dispose(); } catch { }
-                        foreach (var tex in _sharedTextures) try { tex.Dispose(); } catch { }
-                        _sharedTextures = new ID3D11Texture2D[newHandles.Length];
-                        _keyedMutexes = new IDXGIKeyedMutex[newHandles.Length];
-                        for (int i = 0; i < newHandles.Length; i++)
-                        {
-                            _sharedTextures[i] = dev1.OpenSharedResource1<ID3D11Texture2D>(new IntPtr(newHandles[i]));
-                            _keyedMutexes[i] = _sharedTextures[i].QueryInterface<IDXGIKeyedMutex>();
-                        }
-                        _currentFrameIdx = -1;
-                        lastSeq = _frameSeq;
-                        Logger.Log($"[SeatHost] Agente nuevo de la sesión: {newHandles.Length} textura(s).");
+                        newHandles = Interlocked.Exchange(ref _pendingHandles, null);
+                        transferId = _pendingTransferId;
+                        waiting = Interlocked.Exchange(ref _pendingWaiting, null);
+                        seq = _frameSeq;
+                        frameIdx = _currentFrameIdx;
+                        frameQpc = _currentFrameQpc;
                     }
-                    if (Interlocked.Exchange(ref _pendingWaiting, null) is { } waiting && waiting.Length == width * height * 4)
+                    if (newHandles is not null)
+                    {
+                        using (newHandles)
+                        {
+                            foreach (var km in _keyedMutexes) try { km.Dispose(); } catch { }
+                            foreach (var tex in _sharedTextures) try { tex.Dispose(); } catch { }
+                            OpenTextureRing(dev1, newHandles, width, height);
+                        }
+                        channel.SendControlJson(TextureTransferAck.Opened(transferId));
+                        Logger.Log($"[SeatHost] Agente nuevo de la sesión: {ReceivedTextureRing.Count} textura(s).");
+                    }
+                    if (waiting is not null && waiting.Length == (long)width * height * 4)
                     {
                         _ctx!.UpdateSubresource(waiting.AsSpan(), _lastFrame!, 0, (uint)(width * 4));
                         _curVisible = false;
-                        haveFrame = forcePresent = true;
+                        haveFrame = true;
                     }
 
-                    bool newFrame = _frameSeq != lastSeq, newCursor = _cursorSeq != lastCursor;
-                    if (!newFrame && !(newCursor && haveFrame) && !forcePresent) continue;
-
-                    // Primero se espera a que haya hueco para presentar y después se toma lo más nuevo:
-                    // lo que llegue durante la espera (otro fotograma, más movimiento del cursor)
-                    // entra en esta presentación en vez de esperar a la siguiente.
-                    Native.WaitForSingleObject(waitable, 100);
-
-                    int seq = _frameSeq;
-                    int frameIdx = _currentFrameIdx;
-                    long frameQpc = _currentFrameQpc;
                     bool frameCopied = false;
                     if (seq != lastSeq && frameIdx >= 0 && frameIdx < _keyedMutexes.Length)
                     {
@@ -430,6 +443,7 @@ internal sealed class ActiveSeatHost
                         else busy++;
                         lastSeq = seq;   // si el agente ya la reescribió, llegará otro aviso
                     }
+                    lastSeq = seq;
                     lastCursor = _cursorSeq;
 
                     // Ya se esperó al hueco: se presenta siempre que haya imagen (aunque la copia
@@ -452,16 +466,42 @@ internal sealed class ActiveSeatHost
             }
             finally
             {
+                _stopping = true;
+                try { channel.Dispose(); } catch { }
+                // Audio/cursor receive operations must be finished before
+                // disposing their objects or any unconsumed texture ring.
+                if (receiveThread is { IsAlive: true }) receiveThread.Join();
+                Interlocked.Exchange(ref _pendingHandles, null)?.Dispose();
+                Volatile.Write(ref _channel, null);
                 Cleanup();
             }
         }
     }
 
-    private volatile int _currentFrameIdx = -1;
+    private void OpenTextureRing(ID3D11Device1 device, ReceivedTextureRing handles, int width, int height)
+    {
+        _sharedTextures = new ID3D11Texture2D[ReceivedTextureRing.Count];
+        _keyedMutexes = new IDXGIKeyedMutex[ReceivedTextureRing.Count];
+        for (int i = 0; i < ReceivedTextureRing.Count; i++)
+        {
+            var texture = device.OpenSharedResource1<ID3D11Texture2D>(handles[i]);
+            _sharedTextures[i] = texture;
+            var desc = texture.Description;
+            if (desc.Width != (uint)width || desc.Height != (uint)height ||
+                desc.Format != Format.B8G8R8A8_UNorm || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+                desc.SampleDescription.Count != 1 || !desc.MiscFlags.HasFlag(ResourceOptionFlags.SharedKeyedMutex))
+                throw new InvalidDataException("Unexpected shared presentation texture description.");
+            _keyedMutexes[i] = texture.QueryInterface<IDXGIKeyedMutex>();
+        }
+    }
+
+    private readonly object _frameGate = new();
+    private int _currentFrameIdx = -1;
     /// <summary>Imagen de espera (BGRA, del tamaño de las texturas) pendiente de poner: la sesión se reinicia.</summary>
     private volatile byte[]? _pendingWaiting;
     /// <summary>Texturas de un agente nuevo (la sesión volvió) pendientes de abrir.</summary>
-    private volatile long[]? _pendingHandles;
+    private ReceivedTextureRing? _pendingHandles;
+    private Guid _pendingTransferId;
     /// <summary>QPC de composición del último fotograma avisado (lo pone el agente).</summary>
     private long _currentFrameQpc;
     /// <summary>QPC de lectura del ratón del movimiento más antiguo aún no presentado (0 = ninguno).</summary>
@@ -470,11 +510,11 @@ internal sealed class ActiveSeatHost
     private readonly AutoResetEvent _wake = new(false);
     private ID3D11Texture2D? _lastFrame;
 
-    private void ReceiveLoop(SeatChannel channel)
+    private void ReceiveLoop(SeatChannel channel, int frameWidth, int frameHeight)
     {
         while (!_stopping)
         {
-            var msg = channel.Receive();
+            var msg = channel.Receive(SeatBridgePolicy.AgentHeader);
             if (msg is null) break;
 
             var (type, data) = msg.Value;
@@ -483,9 +523,12 @@ internal sealed class ActiveSeatHost
                 case SeatMsg.Frame:
                     if (data.Length >= 4)
                     {
-                        if (data.Length >= 12) Volatile.Write(ref _currentFrameQpc, BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(4, 8)));
-                        _currentFrameIdx = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, 4));
-                        _frameSeq++;
+                        lock (_frameGate)
+                        {
+                            _currentFrameQpc = BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(4, 8));
+                            _currentFrameIdx = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, 4));
+                            _frameSeq++;
+                        }
                         _wake.Set();
                     }
                     break;
@@ -529,7 +572,6 @@ internal sealed class ActiveSeatHost
                     break;
 
                 case SeatMsg.Json:
-                    try
                     {
                         var json = SeatChannel.ParseJson(data);
                         if (json["op"]?.GetValue<string>() == "stop")
@@ -543,33 +585,77 @@ internal sealed class ActiveSeatHost
                             int bits = json["bits"]?.GetValue<int>() ?? 32;
                             SetupAudioFormat(sampleRate, channels, bits);
                         }
-                        else if (json["op"]?.GetValue<string>() == "waiting" && json["path"]?.GetValue<string>() is { } waitPath)
+                        else if (json["op"]?.GetValue<string>() == "waiting")
                         {
-                            // "OSWP", ancho, alto y los píxeles BGRA (WaitingImage).
-                            var bytes = File.ReadAllBytes(waitPath);
-                            if (bytes.Length > 12 && bytes.AsSpan(0, 4).SequenceEqual("OSWP"u8))
+                            var title = json["title"]?.GetValue<string>();
+                            var subtitle = json["subtitle"]?.GetValue<string>();
+                            if (title is null || subtitle is null || title.Length > 256 || subtitle.Length > 256 ||
+                                frameWidth <= 0 || frameHeight <= 0 || (long)frameWidth * frameHeight > 16 * 1024 * 1024)
+                                throw new InvalidDataException("Invalid waiting-image parameters.");
+                            RetireAgentMedia();
+                            var bytes = Mosaic.WaitingImage.Render(frameWidth, frameHeight, title, subtitle);
+                            lock (_frameGate)
                             {
                                 _pendingWaiting = bytes[12..];
-                                _wake.Set();
+                                _currentFrameIdx = -1;
+                                _frameSeq++;
                             }
+                            _wake.Set();
                         }
                         else if (json["op"]?.GetValue<string>() == "reattach" && json["handles"] is JsonArray reHandles)
                         {
-                            _pendingHandles = reHandles.Select(h => h!.GetValue<long>()).ToArray();
+                            // Take ownership before retiring old media, so an
+                            // audio/graphics failure cannot leak a received ring.
+                            var received = ReceivedTextureRing.Parse(reHandles);
+                            try
+                            {
+                                RetireAgentMedia();
+                                lock (_frameGate)
+                                {
+                                    _pendingTransferId = TextureTransferAck.ReadId(json);
+                                    Interlocked.Exchange(ref _pendingHandles, received)?.Dispose();
+                                    _currentFrameIdx = -1;
+                                    _frameSeq++;
+                                }
+                            }
+                            catch { received.Dispose(); throw; }
                             _wake.Set();
                         }
                         else if (json["op"]?.GetValue<string>() == "audio_missing")
                         {
+                            RetireAudio();
                             // El agente escribe su log como el usuario del puesto (a veces en su %TEMP%);
                             // repetirlo aquí lo deja donde se mira.
                             Logger.Error($"[SeatHost] {json["reason"]?.GetValue<string>() ?? "El puesto no tiene dispositivo de audio."}");
                         }
                     }
-                    catch { }
                     break;
             }
         }
         _stopping = true;
+    }
+
+    // Waiting/reattach follows retirement of the old agent relay. Retire its
+    // CPU-side media state too; a replacement must supply a fresh format and
+    // shape. Already submitted audio/GPU work cannot be recalled.
+    private void RetireAgentMedia()
+    {
+        _curVisible = false;
+        _curX = _curY = 0;
+        Interlocked.Exchange(ref _cursorSrcQpc, 0);
+        _cursorRenderer?.ResetShape();
+        _cursorSeq++;
+        RetireAudio();
+    }
+
+    private void RetireAudio()
+    {
+        _audioBuffer?.Retire();
+        _audioBuffer = null;
+        if (_wasapiOut is not { } output) return;
+        try { output.Stop(); }
+        finally { output.Dispose(); }
+        _wasapiOut = null;
     }
 
     private void InitAudio()
@@ -588,9 +674,8 @@ internal sealed class ActiveSeatHost
                 return;
             }
 
-            // Formato por defecto de la tarjeta hasta recibir audio_format
-            var mix = dev.AudioClient.MixFormat;
-            SetupAudioDevice(dev, mix);
+            // The agent must announce the format before creating playback.
+            _currentAudioDevice = dev;
         }
         catch (Exception ex)
         {
@@ -604,9 +689,7 @@ internal sealed class ActiveSeatHost
     {
         try
         {
-            _wasapiOut?.Stop();
-            _wasapiOut?.Dispose();
-
+            RetireAudio();
             _currentAudioDevice = dev;
             _audioBuffer = new SeatJitterBuffer(wf);
             _wasapiOut = new WasapiOut(dev, AudioClientShareMode.Shared, true, 10);
@@ -617,6 +700,7 @@ internal sealed class ActiveSeatHost
         catch (Exception ex)
         {
             Logger.Warning($"[SeatHost] Error al iniciar WasapiOut: {ex.Message}");
+            RetireAudio();
         }
     }
 
@@ -842,8 +926,7 @@ internal sealed class ActiveSeatHost
         if (_inputChannel is not null) SeatInputRouter.Unregister(_seatId, _inputChannel);
         if (_consoleClip) ConsoleShare.SetVirtual(null);
 
-        try { _wasapiOut?.Stop(); } catch { }
-        try { _wasapiOut?.Dispose(); } catch { }
+        try { RetireAudio(); } catch { }
         _cursorRenderer?.Dispose();
         try { _lastFrame?.Dispose(); } catch { }
 
@@ -984,11 +1067,26 @@ float4 ps_main(PS_IN input) : SV_TARGET {
     /// </summary>
     public void UpdateShape(uint type, int w, int h, int pitch, int hotX, int hotY, ReadOnlySpan<byte> shapeBytes)
     {
-        if (w <= 0 || h <= 0) return;
+        if (w <= 0 || h <= 0 || type is not (1 or 2))
+        {
+            // Masked-color composition needs framebuffer-dependent XOR. Do
+            // not display stale pixels from the previous supported shape.
+            ResetShape();
+            return;
+        }
         lock (_shapeLock)
         {
             ConvertShape(type, w, h, pitch, hotX, hotY, shapeBytes);
             _shapeDirty = true;
+        }
+    }
+
+    internal void ResetShape()
+    {
+        lock (_shapeLock)
+        {
+            _width = _height = _hotX = _hotY = 0;
+            _shapeDirty = false;
         }
     }
 
@@ -1079,18 +1177,20 @@ float4 ps_main(PS_IN input) : SV_TARGET {
 
     public unsafe void DrawCursor(ID3D11Texture2D backBuffer, int curX, int curY, bool visible)
     {
+        int width, height, hotX, hotY;
         lock (_shapeLock)
         {
             if (_shapeDirty && _bgraPixels is not null && _width > 0 && _height > 0) UploadShape();
             _shapeDirty = false;
+            (width, height, hotX, hotY) = (_width, _height, _hotX, _hotY);
         }
-        if (!visible || _cursorSrv is null || _vs is null || _ps is null || _width <= 0 || _height <= 0)
+        if (!visible || _cursorSrv is null || _vs is null || _ps is null || width <= 0 || height <= 0)
             return;
 
-        int left = curX - _hotX;
-        int top = curY - _hotY;
-        int right = left + _width;
-        int bottom = top + _height;
+        long left = (long)curX - hotX;
+        long top = (long)curY - hotY;
+        long right = left + width;
+        long bottom = top + height;
 
         // Convertir coordenadas de píxeles a NDC [-1, 1]
         float x0 = (left / (float)_targetWidth) * 2.0f - 1.0f;

@@ -6,7 +6,7 @@
 
 <sub><b>OpenStreamMS</b> = OpenStream <b>M</b>ulti-<b>S</b>eat</sub>
 
-Isolated streaming sessions for **Moonlight** and **WebRTC TVs**, and **local seats** that turn one PC into several —
+Isolated streaming sessions for **Moonlight** and **Artemis**, and **local seats** that turn one PC into several —
 managed from a web dashboard, a tray icon or a REST API.
 
 [![Latest release](https://img.shields.io/github/v/release/OpenstreamCo/OpenStreamMultiSeat?style=flat-square&color=7c5cff)](https://github.com/OpenstreamCo/OpenStreamMultiSeat/releases/latest)
@@ -15,7 +15,7 @@ managed from a web dashboard, a tray icon or a REST API.
 [![.NET 10](https://img.shields.io/badge/.NET-10-512bd4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/download)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-**[⬇ Download](https://github.com/OpenstreamCo/OpenStreamMultiSeat/releases/latest)** ·
+**[Upstream releases (not this qualification branch)](https://github.com/OpenstreamCo/OpenStreamMultiSeat/releases/latest)** ·
 [Quick start](#-quick-start) ·
 [Features](#-features) ·
 [Local seats](#local-seats) ·
@@ -32,7 +32,7 @@ managed from a web dashboard, a tray icon or a REST API.
 <td width="33%" valign="top">
 
 ### 🎮 Streaming sessions
-Every session is its own Windows desktop (RDP) with its own Sunshine. Stream games to several people at once while you keep using the PC.
+Each isolated session has its own Windows desktop (RDP) and Apollo instance. Concurrent operation depends on Windows session support and qualification.
 
 </td>
 <td width="33%" valign="top">
@@ -43,8 +43,8 @@ Plug in another monitor, keyboard, mouse, gamepad and headphones: a session show
 </td>
 <td width="33%" valign="top">
 
-### 📺 Moonlight + WebRTC
-Each session serves Moonlight apps, Samsung TVs running Moonlight WebRTC, or both. Ports and firewall are handled for you.
+### 📺 Moonlight + Artemis
+Apollo is the sole streaming backend. Client interoperability and performance are pending qualification. Product-owned firewall rules require explicit host and client addresses.
 
 </td>
 </tr>
@@ -67,11 +67,17 @@ Each session serves Moonlight apps, Samsung TVs running Moonlight WebRTC, or bot
 
 ## 🚀 Quick start
 
-1. **Download** `OpenStreamMS-Setup-x.x.x.exe` from [Releases](https://github.com/OpenstreamCo/OpenStreamMultiSeat/releases/latest).
-2. **Install** it as Administrator. It sets up the service, the tray icon and the drivers it needs (ViGEmBus, HidHide).
-3. **Open OpenStreamMS** from the Start menu, create your admin account and follow the built-in guide to your first session.
+> [!WARNING]
+> This Apollo integration is a review-only development branch. No qualified Windows installer
+> or runtime artifact has been produced. Upstream releases refer to the historical backend,
+> not this branch. Ordinary RemoteIdd and composite startup remain blocked; do not weaken
+> Windows security controls to bypass the gate.
 
-Then add the PC in Moonlight (or on your TV) — **Connect** in the dashboard shows the name, addresses and ports to use.
+After a reviewed ordinary installer is available, install as Administrator, open the dashboard,
+and read `setup-code.txt` in the installation directory using an elevated terminal or editor.
+The one-time setup code is regenerated on service restart until setup succeeds. Create the
+administrator account and configure the intended streaming addresses before connecting clients.
+Controller drivers are not installed automatically.
 
 > [!IMPORTANT]
 > **Several sessions at once.** Officially, several Windows sessions at the same time are only supported on **Windows Server with the Remote Desktop Session Host role and RDS user CALs**.
@@ -83,17 +89,16 @@ Then add the PC in Moonlight (or on your TV) — **Connect** in the dashboard sh
 ## 🧩 Features
 
 **Sessions**
-- 🔒 **Isolated RDP sessions** — each one under its own Windows account and Sunshine instance, separate from your desktop
+- 🔒 **Isolated RDP sessions** — each one under its own Windows account and Apollo instance, separate from your desktop
 - 👤 **Isolated users** — auto-managed `osms-…` users, optionally ephemeral (wiped on stop); kept users preserve Steam logins, saves and settings
 - 🖥️ **Local desktop session** — stream the PC's own desktop too (no RDP); stopping it never signs anyone out
 - 🧪 **Independent stream profile** — per-session `USERPROFILE`/`APPDATA`/temp sandbox so local and stream apps don't share lock files
 - ♨️ **Steam next to your own** — Steam on the console and in a session at the same time, even with the same Windows user
 
 **Streaming**
-- 📺 **Moonlight, WebRTC or both** per session, with automatic free ports and collision checks
-- ⚡ **Low latency to TVs** — zero playout delay: 1080p60 from 54 → 38 ms screen to screen
-- 🎞️ **A true 60 fps** in RDP sessions (instead of 58.8 Hz)
-- 🧬 **RemoteIdd display** *(experimental)* — our own IddCx driver hands frames to Sunshine as a GPU texture, no screen capture
+- 📺 **Moonlight / Artemis** protocol through Apollo, with automatic port allocation and collision checks; interoperability not yet qualified
+- ⚡ **GPU-resident capture** — hardware encoding and latency still require Windows measurement
+- 🧬 **RemoteIdd display** *(qualification only)* — authenticated primary GPU capture and native extended displays
 - 🧩 **Composite sessions** *(experimental)* — two to four sessions in one stream of their own (side by side, stacked, 2×2 or one large and two small), set up on a visual grid; controller N goes to slot N ([details](docs/sesiones-compuestas.md))
 
 **Local seats**
@@ -103,8 +108,8 @@ Then add the PC in Moonlight (or on your TV) — **Connect** in the dashboard sh
 
 **Management**
 - 🌐 **Web dashboard** (any browser, phones included) + **REST API** with OpenAPI docs at `/scalar/v1`
-- 🔔 **Tray icon** with per-session controls and pairing notifications for Moonlight and TVs
-- ♻️ **Auto-start and self-healing** — sessions come back after a restart; Sunshine is relaunched if it crashes
+- 🔔 **Tray icon** with per-session controls and manual pairing for Apollo clients
+- ♻️ **Auto-start and self-healing** — sessions come back after a restart; Apollo is relaunched within the configured recovery policy if it crashes
 - 🎨 Themes (Dark, Light, Synthwave, Retro, Matrix…) and **22 languages**
 - 🧹 **Clean shutdown** — seats sign out with a real logoff, so Windows always shuts down
 
@@ -121,11 +126,11 @@ Then add the PC in Moonlight (or on your TV) — **Connect** in the dashboard sh
 <details id="installation">
 <summary><b>Installation</b> — installer, uninstall, build from source</summary>
 
-### Option A — Installer (recommended)
+### Option A — Reviewed ordinary installer (not yet available)
 
-1. Download `OpenStreamMS-Setup-x.x.x.exe` from [Releases](https://github.com/OpenstreamCo/OpenStreamMultiSeat/releases)
-2. Run it as Administrator and follow the wizard
-3. The installer registers the Windows service, adds the tray icon to Windows startup, and optionally starts everything immediately
+A future reviewed installer registers the Windows service, adds the tray icon to Windows startup,
+and optionally starts the service. It does not bundle experimental drivers. Existing RemoteIdd
+installations require [reviewed legacy removal](Native/RemoteIdd/LEGACY-REMOVAL.md) first.
 
 To uninstall, use **Apps & Features** → *OpenStreamMS* → Uninstall. It asks two questions:
 
@@ -141,15 +146,21 @@ Silent uninstall: `unins000.exe /VERYSILENT [/PURGEDATA] [/REMOVEDEPS]`.
 - Windows 10/11 (x64)
 - [.NET 10 SDK](https://dotnet.microsoft.com/download)
 - Remote Desktop enabled (*System Properties → Remote → Allow remote connections*)
-- *(Optional)* [SudoVDA](https://github.com/SudoMaker/SudoVDA) for virtual display support
+- A separately built and reviewed Apollo runtime artifact; the checkout has no streaming executable
+- Optional qualification components are built separately; do not install experimental drivers on an ordinary host
 
-**Build & install**
+**Source build (after staging the reviewed Apollo artifact)**
+
+Use `Core/Installer/Stage-Apollo.ps1` with the separately reviewed payload directory, manifest,
+and independently established SHA-256 of the manifest. The expected source commit and companion
+integration contract are checked by the script. Keep matching corresponding source and license
+notices. Staging is not binary attestation. Then build without installing:
 
 ```bat
 dotnet publish -c Release -r win-x64 --self-contained -o publish\
-cd publish
-OpenStreamMS.exe --install
 ```
+
+Do not install the result before Windows qualification.
 
 **Uninstall**
 
@@ -159,7 +170,7 @@ OpenStreamMS.exe --uninstall
 
 ### Building the installer
 
-Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) and the reviewed Apollo payload already staged. The ordinary build does not build or sign experimental drivers.
 
 ```bat
 cd Core\Installer
@@ -180,10 +191,11 @@ Edit `service.config.json` in the install directory (created automatically on fi
   "StreamUser": {
     "Username": "streamuser",
     "Domain":   ".",
-    "Password": "YourPassword"
+    "Password": ""
   },
-  "SunshineExePath": "C:\\Program Files\\Sunshine\\Sunshine.exe",
   "RdpBackground":   true,
+  "StreamingLocalAddresses": [],
+  "StreamingRemoteAddresses": [],
   "VddEnabled":      false,
   "ApiPort":         5000,
   "LogLevel":        "Error",
@@ -198,12 +210,13 @@ Edit `service.config.json` in the install directory (created automatically on fi
 | `StreamUser.Username` | `streamuser` | Local Windows account for the streaming session |
 | `StreamUser.Domain` | `.` | Domain (`.` = local machine) |
 | `StreamUser.Password` | — | Password for the stream user |
-| `SunshineExePath` | `Sunshine\sunshine.exe` | Path to `Sunshine.exe` |
+| `SunshineExePath` | fixed `Apollo\sunshine.exe` | Retained legacy field name; alternate paths are not honored |
 | `RdpBackground` | `true` | Hide the FreeRDP window (set `false` for debugging) |
-| `VddEnabled` | `false` | Enable virtual display patch in Sunshine's `apps.json` |
+| `VddEnabled` | `false` | Legacy field; not a RemoteIdd display authorization |
+| `StreamingLocalAddresses`, `StreamingRemoteAddresses` | `[]` | Explicit canonical individual host/client IPs; empty lists create no remote allow rules |
 | `ApiPort` | `5000` | Port for the web dashboard and REST API |
 | `AdminUsername` | — | Web UI admin username (configured on first run) |
-| `LogLevel` | `Error` | Minimum log level for the service, tray icon, seats and Sunshine: `Info`, `Warning`, `Error` or `Off`. Also in the dashboard under **More → Settings** |
+| `LogLevel` | `Error` | Minimum log level for the service, tray icon, seats and Apollo: `Info`, `Warning`, `Error` or `Off`. Also in the dashboard under **More → Settings** |
 
 </details>
 
@@ -211,18 +224,22 @@ Edit `service.config.json` in the install directory (created automatically on fi
 <summary><b>Web dashboard</b> — what you can do from it</summary>
 
 Open **OpenStreamMS** from the Start menu or the desktop: the dashboard opens in its own window
-(WebView2; without it, in the default browser). It is also at `http://localhost:5000` in any
-browser, phones included.
+(WebView2; without it, in the default browser). It is also at `http://localhost:5000` in a local browser.
+The management listener is loopback-only; remote management requires a separately configured
+authenticated HTTPS reverse proxy. Streaming firewall rules are independent of this listener.
 
-On first access you will be prompted to create admin credentials, and a getting-started guide
-shows what is missing (components, first session, how to connect). After that, the dashboard lets you:
+On first access you will be prompted for the protected one-time setup code and admin credentials, and a getting-started guide
+shows what is missing (components, first session, how to connect). The setup code is read from the installation directory by a Windows administrator and deleted after successful setup.
+
+The service protects persisted Windows/Apollo passwords and its authentication secret with Windows DPAPI under the service account. Existing nonempty plaintext fields are migrated on load; no new plaintext recovery copy is made. Back up the original configuration securely before upgrading and retain the service identity and DPAPI keys. The encrypted files are not a portable backup for another machine or account, and older builds cannot read the protected JSON format. If a secret cannot be recovered, stop and restore a trusted compatible backup or re-enter credentials through an administrator-controlled recovery procedure. Do not delete the original file to make startup succeed. Previously exposed credentials and old plaintext backups require separate review and rotation.
+
+After setup, the dashboard lets you:
 
 - Create, edit, start, stop, and delete streaming sessions from one window (rarely used options under *Advanced*)
 - Follow each session's start step by step; errors come with **View log** and **Retry**
-- **Connect** shows the PC's name, LAN addresses and ports to add it in Moonlight or on a TV
-- See how many Moonlight clients and WebRTC TVs are connected to each session
+- **Connect** shows the PC's name, LAN addresses and ports to add it in a compatible client
+- Submit the pairing PIN through the administrator-managed Apollo API
 - Enable auto-start and the **independent stream profile** per session
-- Choose **Moonlight**, **WebRTC** or **both** in each session's settings
 - View real-time per-session logs and set the global log level in **Settings**
 - Pick a theme (System, Dark, Light, Synthwave, Retro, Matrix) and the visual effects: *Automatic* reduces them while someone is streaming or a seat is on, so the GPU stays with the encoder
 - Create **local seats** in the *Seats* tab, test their monitor, audio output and microphone, and see which session each seat uses
@@ -231,44 +248,41 @@ shows what is missing (components, first session, how to connect). After that, t
 </details>
 
 <details>
-<summary><b>Streaming protocols and ports</b> — Moonlight, WebRTC, firewall</summary>
+<summary><b>Streaming protocols and ports</b> — Apollo, Moonlight, Artemis, firewall</summary>
 
-Sessions run the Sunshine in `Sunshine\` (or the one set in `SunshineExePath`). With the
-[sunshine-webrtc](https://github.com/OpenstreamCo/Sunshine-Web-RTC) build, a session can serve:
+Sessions use only the reviewed Apollo payload in `Apollo\`. Its inherited executable and
+configuration filenames (`sunshine.exe`, `sunshine.conf`, `sunshine_state.json`) are not a
+separate backend. The original WebRTC browser/TV transport remains a required capability,
+but its server must be ported from the original fork into Apollo; it is not operational
+in this payload. Saved WebRTC/Both selections and port reservations are preserved and
+cannot start until the transport is implemented and qualified. Explicitly selecting
+Moonlight permits native streaming without silently rewriting the saved selection.
+Old pairing data is not imported automatically; pair clients again using Apollo's PIN flow.
+See [alternative streaming qualification](docs/alternative-streaming-qualification.md).
 
-| Protocol | Clients | Ports opened in the firewall |
-|---|---|---|
-| **Moonlight** | Moonlight apps | TCP+UDP `port-5 .. port+21` (HTTPS, HTTP, video/control/audio, RTSP) |
-| **WebRTC** | Samsung TVs with Moonlight WebRTC | TCP `WebRtcPort`, UDP 8000 (TV discovery) and UDP `WebRtcMediaPortMin..Max` |
-| **Both** (default for new sessions) | Both | All of the above |
+The product-owned firewall uses the selected base port `p`:
 
-`PUT /api/sessions/{id}/protocol` changes it live: OpenStreamMS
-writes `stream_protocol` to the instance's `sunshine.conf`, opens or closes the ports and restarts only
-Sunshine, keeping the RDP session. Sunshine's own panel has the same switch on its **Network** tab;
-when Sunshine restarts, OpenStreamMS adopts the value saved there, so the last change wins. WebRTC
-ports are managed by OpenStreamMS and rewritten on every start.
+| Protocol | Inbound ports |
+|---|---|
+| TCP | `p-5`, `p`, `p+21` |
+| UDP | `p+9` through `p+13`, `p+21` |
 
-New sessions get free ports automatically (`GET /api/sessions/ports/suggest`: Moonlight base in steps
-of 100 from 47989, WebRTC from 8000, media in blocks of 20 from 40000). Creating or editing a session
-whose ports overlap another session's is refused, and so is starting one whose ports are in use by a
-running session. Ports of a protocol that is off do not count. UDP 8000 is shared: every instance
-answers a TV's discovery broadcast with its own name and port. Sessions created before this feature
-stay **Moonlight** until switched.
+Configure both `StreamingLocalAddresses` and `StreamingRemoteAddresses` with explicit,
+canonical individual IP addresses, or leave both empty. Empty lists create no product-owned
+remote allow rules. Windows Firewall must remain enabled with default inbound blocking;
+other rules and Tailscale authorization still require independent review. The dashboard and
+Apollo management endpoints are not exposed by these streaming rules. Client compatibility,
+port behavior and end-to-end latency remain pending Windows qualification.
 
-The bundled `Sunshine\` is a sunshine-webrtc build. To use another Sunshine, replace the contents of
-`Sunshine\` (or point `SunshineExePath` at one). Existing sessions pick up the new binaries on their next start; their
-`config\` (settings, paired Moonlight clients and TVs) is kept. A Sunshine without WebRTC support
-ignores the protocol and the dashboard warns on sessions set to WebRTC or both. Paired TVs
-(`webrtc_tv_clients.json`) are backed up with `sunshine_state.json`.
-
-The bundled build streams to TVs with zero playout delay: each frame is shown the moment it is
-decoded, with no jitter buffer, and the picture no longer waits for the audio. Screen to screen,
-1080p60 went from 54 to 38 ms and 2160p60 from 73 to about 50 ms in Sunshine-Web-RTC's latency test.
-
-**RemoteIdd display (experimental).** An IddCx display driver of our own for RDP sessions, built on
-documented Windows APIs only: Sunshine (`capture = remoteidd`) takes each frame from a shared GPU
-texture instead of capturing the screen. Optional in the installer (test certificate, takes effect
-after a restart); used automatically when installed. See [Native/RemoteIdd](Native/RemoteIdd/README.md).
+**RemoteIdd display (experimental).** A separate qualification-only IddCx driver
+for isolated RDP desktops. The Apollo integration uses authenticated named GPU
+textures for streaming the primary display. The second virtual monitor is intended
+for ordinary Windows applications and native display capture. Ordinary
+startup remains gated and no test-signed driver package is included in the
+normal installer. Windows compilation and end-to-end qualification are still
+required. See [Native/RemoteIdd](Native/RemoteIdd/README.md) and
+[legacy removal](Native/RemoteIdd/LEGACY-REMOVAL.md) before upgrading or removing
+an earlier experimental installation.
 
 </details>
 
@@ -290,7 +304,7 @@ gamepads and audio outputs by dragging them onto a seat.
 | **Microphone** | Optional. The session reconnects with RDP microphone redirection to that device, which shows up inside the session as *Remote Audio*. A microphone belongs to one seat only. The bundled FreeRDP carries a patch so each seat opens its own microphone (`FreeRDP/patches`). |
 | **Identify** | In the seat editor, **Test** shows the OpenStreamMS logo on a monitor (turning it on for a few seconds if needed), plays a chime on an audio output or shows a microphone's level, and the keyboard, mouse or gamepad you press lights up in the device list. |
 
-**Exclusive and shared seats.** An *exclusive* seat pauses Moonlight/WebRTC for its session while it
+**Exclusive and shared seats.** An *exclusive* seat pauses streaming for its session while it
 is on. A *shared* seat keeps streaming, so the same desktop can be used at the desk and on a TV.
 
 **Split screen.** Up to four seats can share one monitor, which works as a 2×2 grid: each seat takes the whole screen, a half (vertical: left/right; horizontal: top/bottom) or a quarter, as long as their parts don't overlap. The session is set to the size of its part (e.g. 960×1080 for a vertical half of a 1920×1080 monitor, 960×540 for a quarter), and the monitor stays on the desktop while any part is in use. Each half has its own keyboard, mouse, gamepads and audio output, like any seat. Two windows share the monitor, so Windows composes them instead of flipping each one directly: expect about one extra frame of latency compared with a full-screen seat. The **main monitor** can be split too: a seat takes one half and the console keeps the other with a real desktop of that size (taskbar, Start and notifications included). With [SudoVDA](https://github.com/SudoMaker/SudoVDA) installed, the console moves to a virtual display of that half that is shown on the monitor like a seat; without it, only maximized windows respect the half. The console takes the largest free part; if what's left is L-shaped, the rest is blacked out. When seats fill the whole monitor, the console stays behind as host only. A seat can never take the whole main monitor.
@@ -313,7 +327,7 @@ is on. A *shared* seat keeps streaming, so the same desktop can be used at the d
 Pro the monitor is added to and removed from the desktop by OpenStreamMS, so it shows the console's
 desktop when no seat uses it. A seat's keyboard and mouse don't work on the console while the seat is
 on, and keyboard LEDs (Caps Lock…) stay off. Input is injected, so some anti-cheat systems may reject
-it. DRM-protected video is black, as in Sunshine. A host-only console (a technical user with
+it. DRM-protected video is black, as in the inherited capture architecture. A host-only console (a technical user with
 autologon) is recommended.
 
 Design notes and measurements (Spanish): [docs/puestos-locales.md](docs/puestos-locales.md).
@@ -332,16 +346,16 @@ Design notes and measurements (Spanish): [docs/puestos-locales.md](docs/puestos-
 <details>
 <summary><b>Independent stream profile</b></summary>
 
-When **independent stream profile** is enabled for a session, OpenStreamMS launches Explorer, Sunshine, and Sunshine apps with a separate profile root:
+When **independent stream profile** is enabled for a session, OpenStreamMS launches Explorer, Apollo, and Apollo apps with a separate profile root:
 
 ```
 C:\Users\<user>                    ← your normal local profile
 C:\Users\<user>\_OpenStreamMS_Stream ← stream session profile sandbox
 ```
 
-The sandbox sets `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`, `LOCALAPPDATALOW`, `TEMP`, `TMP`, and XDG paths for the stream process tree. Sunshine also receives the same values in `apps.json`, so commands launched from Moonlight inherit the isolated profile even after Sunshine restarts.
+The sandbox sets `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`, `LOCALAPPDATALOW`, `TEMP`, `TMP`, and XDG paths for the stream process tree. Apollo also receives the same values in `apps.json`, so commands launched from Moonlight inherit the isolated profile even after Apollo restarts.
 
-This is native Windows process/profile isolation, not Windows Sandbox. Windows Sandbox is a separate VM and cannot be attached transparently to the existing RDP/Sunshine session without a different streaming architecture.
+This is native Windows process/profile isolation, not Windows Sandbox. Windows Sandbox is a separate VM and cannot be attached transparently to the existing RDP/Apollo session without a different streaming architecture.
 
 Applications that use machine-global mutexes, HKCU registry keys, or their own installation directory for locks may still require a separate Windows user or a separate app installation.
 
@@ -353,8 +367,7 @@ Applications that use machine-global mutexes, HKCU registry keys, or their own i
 The tray icon (`OpenStreamMS.exe --tray`) runs in the user's desktop session and provides quick access without opening a browser:
 
 - **Double-click** → opens the dashboard
-- **Right-click** → sessions and local seats with a coloured state dot and an on/off action each, and *Open web interface*
-- **Notifications** → a Windows notification when Moonlight or a WebRTC TV waits for a PIN; clicking it opens that session's pairing dialog
+- **Right-click** → open the management panel or exit. Session management and pairing require authentication in the panel.
 
 The menu follows the Windows language (all 22 supported languages: English, Spanish, French, Portuguese, German, Russian, Ukrainian, Bulgarian, Czech, Hungarian, Italian, Japanese, Korean, Polish, Swedish, Turkish, Vietnamese, Chinese Simplified, Chinese Traditional, plus regional variants). The tray icon is registered at Windows startup automatically during installation.
 
@@ -390,7 +403,7 @@ OpenStreamMS.exe  (Windows Service, SYSTEM)
 ├── OpenstreamService.cs    — BackgroundService; owns the 5-second monitoring loop
 ├── ServiceConfig.cs        — Loads/saves service.config.json
 ├── RdpSessionCreator.cs    — Creates the loopback RDP session via WTS API + FreeRDP
-├── SunshineManager.cs      — Launches and monitors Sunshine.exe inside the RDP session
+├── SunshineManager.cs      — Launches and monitors the owned Apollo process inside the RDP session
 ├── SunshineConfigurator.cs — Writes each instance's sunshine.conf and apps.json
 ├── ProcessInSession.cs     — CreateProcessAsUser wrapper; supports custom env overrides
 ├── StreamProfileSetup.cs   — Builds the stream profile sandbox; restarts Explorer with new env
@@ -422,7 +435,7 @@ OpenStreamMS.exe  (Windows Service, SYSTEM)
 ## 📄 License
 
 OpenStreamMS is released under the [MIT License](LICENSE).
-The bundled Sunshine (GPL-3.0) and FreeRDP (Apache-2.0) binaries keep their own licenses — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Apollo (GPL-3.0, separately staged build) and FreeRDP (Apache-2.0) keep their own licenses — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 "MS" stands for *Multi-Seat*. OpenStreamMS is an independent project, not affiliated with or endorsed by Microsoft. Windows is a trademark of Microsoft Corporation.
 

@@ -120,7 +120,7 @@ Sesión del puesto
 ## Encendido de un puesto
 
 1. Arranca la sesión asignada si no lo está.
-2. Si es exclusivo, pausa Sunshine (deja de servirse por Moonlight/WebRTC).
+2. Si es exclusivo, pausa Sunshine (deja de servirse por Moonlight/Artemis).
 3. Activa el monitor (lo añade al escritorio) y lo coloca tocando solo la esquina inferior derecha.
 4. Reconecta la sesión RDP a la resolución/Hz del puesto (la fijada o, si no hay, la que Windows le dio al monitor) y, si el puesto tiene micrófono, con él redirigido (siempre con FreeRDP: mstsc no deja elegirlo). Al apagar se restaura la de la sesión, sin micrófono.
 5. Los mandos del puesto pasan a su sesión (HidHide) y los otros dispositivos USB quedan reservados para su usuario (ACL).

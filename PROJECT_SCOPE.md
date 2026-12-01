@@ -2,7 +2,7 @@
 
 ## Descripcion
 
-OpenStreamMS es un servicio de Windows para crear y gestionar sesiones de streaming de juegos basadas en Sunshine y Moonlight. El sistema automatiza la creacion de sesiones RDP aisladas, lanza una instancia dedicada de Sunshine dentro de cada sesion y ofrece una interfaz web y una API REST para administrar el ciclo de vida completo.
+OpenStreamMS es un servicio de Windows para crear y gestionar sesiones de streaming de juegos basadas en Apollo y Moonlight/Artemis. El sistema automatiza la creacion de sesiones RDP aisladas, lanza una instancia dedicada de Apollo dentro de cada sesion y ofrece una interfaz web y una API REST para administrar el ciclo de vida completo.
 
 El objetivo principal es permitir varias sesiones de streaming independientes sin interferir con el escritorio local del usuario. Cada sesion puede tener su propia configuracion de Sunshine, perfil de ejecucion, puerto de streaming, clientes Moonlight emparejados, logs y estado operativo.
 
@@ -39,7 +39,7 @@ Cada sesion usa una instancia propia de Sunshine ubicada bajo `sessions/<session
 
 El estado de Sunshine se guarda en `sunshine_state.json`, incluyendo credenciales y clientes emparejados. OpenStreamMS debe conservar los dispositivos Moonlight emparejados y solo modificar credenciales cuando corresponda.
 
-Con la build de sunshine-webrtc cada sesion elige protocolo: Moonlight, WebRTC (TVs Samsung con Moonlight WebRTC) o ambos. OpenStreamMS escribe `stream_protocol`, `webrtc_port` y `webrtc_media_port_min/max` en `sunshine.conf`, abre en el firewall solo los puertos de los protocolos activos (Moonlight `port-5..port+21`; WebRTC TCP de senalizacion, UDP 8000 de descubrimiento y rango UDP de media), sugiere puertos libres al crear sesiones y rechaza crear, editar o arrancar sesiones cuyos puertos choquen con otras. El protocolo se puede cambiar en caliente desde la tarjeta de la sesion o desde el interruptor de la pestana Red del panel de Sunshine; al relanzar Sunshine se adopta el ultimo valor guardado. Cuando la plantilla de Sunshine cambia, las instancias existentes se actualizan en el siguiente arranque conservando su carpeta `config`.
+Apollo es el unico backend de streaming, compatible con Moonlight y Artemis. OpenStreamMS valida y reserva exclusivamente los puertos de Apollo. La interfaz y los endpoints no ofrecen puertos ni modos de otros backends. Los protocolos antiguos no compatibles no se inician; su conversion requiere una accion explicita del administrador. Los perfiles y emparejamientos de Apollo se conservan. Las pantallas virtuales independientes pertenecen a la sesion de Windows; la segunda pantalla se usa mediante las APIs nativas de captura, sin integracion especifica con aplicaciones de grabacion.
 
 La rotacion de credenciales del panel Sunshine es configurable por sesion. Si esta activada, OpenStreamMS puede generar credenciales nuevas al arrancar o reparar una desincronizacion del proxy. Si esta desactivada, las credenciales permanecen estables.
 

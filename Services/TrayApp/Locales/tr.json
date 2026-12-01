@@ -19,9 +19,6 @@
   "state.Error": "Hata",
   "pair.title": "Eşleştirme isteği",
   "pair.body": "{0}, '{1}' ile eşleşmek istiyor. PIN'ye girmek için tıklayın.",
-  "pair.tvNamed": "TV {0}",
-  "pair.tvAt": "{0}'de bir TV",
   "pair.deviceAt": "{0}'de bir cihaz",
-  "pair.tv": "Moonlight WebRTC özelliğine sahip bir TV",
   "pair.device": "Bir Moonlight cihazı"
 }

@@ -2,7 +2,7 @@
   "GroupService": "Service :",
   "TaskStartService": "Démarrer le service juste après l'installation",
   "IconComment": "Panneau de contrôle OpenStreamMS",
-  "StatusInstallService": "Enregistrement du service Windows et installation des pilotes (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Enregistrement du service Windows...",
   "StatusRemoveRemoteIdd": "Suppression de l'ancien pilote d'affichage (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Installation du pilote d'affichage des postes (RemoteIdd)...",
   "StatusStartService": "Démarrage du service...",

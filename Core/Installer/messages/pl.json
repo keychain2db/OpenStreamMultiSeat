@@ -2,7 +2,7 @@
   "GroupService": "Serwis:",
   "TaskStartService": "Uruchom usługę zaraz po instalacji",
   "IconComment": "OpenStreamMS",
-  "StatusInstallService": "Rejestracja usługi Windows i instalacja sterowników (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Rejestracja usługi Windows...",
   "StatusRemoveRemoteIdd": "Usuwanie poprzedniego sterownika ekranu (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Instalowanie sterownika ekranu stacji roboczej (RemoteIdd)...",
   "StatusStartService": "Uruchamianie usługi...",

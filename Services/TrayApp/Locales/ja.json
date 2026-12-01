@@ -19,9 +19,6 @@
   "state.Error": "エラー",
   "pair.title": "ペアリング要求",
   "pair.body": "{0} は「{1}」とペアリングしたいと考えています。クリックしてPINを入力します。",
-  "pair.tvNamed": "テレビ {0}",
-  "pair.tvAt": "{0} のテレビ",
   "pair.deviceAt": "{0} のデバイス",
-  "pair.tv": "Moonlight WebRTC を備えたテレビ",
   "pair.device": "Moonlight デバイス"
 }

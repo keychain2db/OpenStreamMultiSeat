@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using Microsoft.Extensions.Hosting;
 using OpenStreamMS.Core.Api;
 using OpenStreamMS.Core.Helpers;
@@ -8,6 +9,7 @@ using System.Diagnostics;
 
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -24,13 +26,28 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         new(SeatStore.Load().ToDictionary(s => s.Id));
     private readonly ConcurrentDictionary<Guid, ActiveSeatSession> _activeSeats = new();
     private readonly object _saveLock = new();
+    private readonly SeatOperationGate _operations = new();
+    private readonly ConcurrentDictionary<Guid, Task> _retiringSeats = new();
+
+    // Only called while owning this seat's operation lease. Do not release the
+    // assignment while a former reader or virtual controller still owns it.
+    private void RequireRetired(Guid id)
+    {
+        if (!_retiringSeats.TryGetValue(id, out var retirement)) return;
+        if (!retirement.IsCompletedSuccessfully)
+            throw new InvalidOperationException(retirement.IsFaulted
+                ? "Peripheral retirement failed; review the retained device ownership before reusing this seat."
+                : "Peripheral retirement is still pending; retry after it completes.");
+        _retiringSeats.TryRemove(id, out _);
+    }
 
     // ── Ciclo de vida ──────────────────────────────────────────────────────────
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         SeatHostControl.StartServer(stoppingToken);
-        UsbCapture.LoadJournal();
+        try { UsbCapture.LoadJournal(); }
+        catch (Exception ex) { Logger.Warning($"[Seats] USB rollback requires review: {ex.Message}"); }
         // Antes de restaurar: uno que se conecte mientras tanto también vuelve a su driver.
         using var usbArrivals = UsbCapture.WatchArrivals();
         if (usbArrivals is null)
@@ -51,7 +68,7 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         // captura de los puestos y puede quitar RemoteIdd de RDP-Tcp.
         try { await OpenStreamMS.Services.Session.RdpWrapperManager.MultiRdpChecked.WaitAsync(TimeSpan.FromSeconds(120), stoppingToken); }
         catch (TimeoutException) { Logger.Warning("[Seats] La comprobación de multi-RDP no terminó en 120 s; se autoarrancan los puestos igualmente."); }
-        catch (OperationCanceledException) { return; }
+        catch (OperationCanceledException) { await StopAllSeats(); return; }
         foreach (var seat in _seats.Values.Where(s => s.AutoStart && s.SessionId is not null))
         {
             if (UsesConsoleUser(seat.SessionId))
@@ -59,6 +76,7 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
                 Logger.Warning($"[Seats] '{seat.Name}' no se autoarranca: usa el mismo usuario que la consola.");
                 continue;
             }
+            if (stoppingToken.IsCancellationRequested) break;
             try { Start(seat.Id); }
             catch (Exception ex) { Logger.Warning($"[Seats] Autoarranque de '{seat.Name}' falló: {ex.Message}"); }
         }
@@ -73,8 +91,16 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         }
         catch (OperationCanceledException) { }
 
-        foreach (var seat in _seats.Values.Where(s => s.State == SeatState.Running))
-            try { Stop(seat.Id); } catch { /* cierre */ }
+        await StopAllSeats();
+    }
+
+    private async Task StopAllSeats()
+    {
+        // Do not allow a queued start/restart to publish after shutdown cleanup.
+        await _operations.Close();
+        foreach (var seat in _seats.Values.Where(s => s.State is SeatState.Running or SeatState.Starting || _activeSeats.ContainsKey(s.Id)))
+            try { StopCore(seat.Id); } catch (Exception ex) { Logger.Warning($"[Seats] Shutdown cleanup failed: {ex.Message}"); }
+        StopConsoleHalf();
     }
 
     // ── Consulta para el aislamiento de mandos ──────────────────────────────────
@@ -87,7 +113,8 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     public int Generation => _generation;
 
     /// <summary>Hay algún puesto encendido (otra sesión que pudo abrir ya un mando).</summary>
-    public bool AnyRunning => _seats.Values.Any(s => s.State == SeatState.Running);
+    public bool AnyRunning => _seats.Values.Any(s => s.State is SeatState.Running or SeatState.Starting ||
+        _retiringSeats.TryGetValue(s.Id, out var retirement) && !retirement.IsCompletedSuccessfully);
 
     /// <summary>
     /// Sesión de Windows con la que se vio cada puesto encendido. Si cambia (la sesión se cerró y
@@ -99,19 +126,22 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     private readonly ConcurrentDictionary<Guid, IReadOnlyList<string>> _guideUsers = new();
 
     /// <summary>
-    /// Sesión de Windows del puesto activo que tiene asignado ese puerto USB, o false si
-    /// ningún puesto encendido lo reclama (entonces el dispositivo va a la consola).
+    /// Claimed port routing. uint.MaxValue is the existing HidHide no-session
+    /// reservation, not a console fallback, while the seat is transitioning.
     /// </summary>
     public bool TryGetSeatWindowsSession(string usbPort, out uint windowsSession)
     {
         windowsSession = 0;
         foreach (var seat in _seats.Values)
         {
-            if (seat.State != SeatState.Running) continue;
+            bool retiring = _retiringSeats.TryGetValue(seat.Id, out var retirement) && !retirement.IsCompletedSuccessfully;
+            if (seat.State is not (SeatState.Running or SeatState.Starting) && !retiring && !_sessionRestarting.ContainsKey(seat.Id)) continue;
             if (!seat.Devices.Any(d => d.UsbPort.Equals(usbPort, StringComparison.OrdinalIgnoreCase))) continue;
-            if (seat.SessionId is not { } sid || sessions.Get(sid) is not { } session) continue;
-            if (session.State != SessionState.Running || session.RdpSessionId == 0) continue;
-            windowsSession = session.RdpSessionId;
+            windowsSession = uint.MaxValue;
+            if (retiring || seat.State != SeatState.Running || _sessionRestarting.ContainsKey(seat.Id) ||
+                seat.SessionId is not { } sid || sessions.Get(sid) is not { } session ||
+                !_activeSeats.TryGetValue(seat.Id, out var active) || !MatchesPresentation(active, session)) return true;
+            windowsSession = active.WindowsSession;
             return true;
         }
         return false;
@@ -170,14 +200,25 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     {
         if (string.IsNullOrWhiteSpace(seat.Name)) throw new ArgumentException(BackendText.Get("error.seatName"));
         seat.Id = seat.Id == Guid.Empty ? Guid.NewGuid() : seat.Id;
-        Validate(seat, seat.Id);
-        _seats[seat.Id] = seat;
-        Save();
+        using var operation = _operations.Enter(seat.Id);
+        lock (_saveLock)
+        {
+            Validate(seat, seat.Id);
+            if (!_seats.TryAdd(seat.Id, seat)) throw new ArgumentException("Seat ID already exists.");
+            Save();
+        }
         Logger.Log($"[Seats] Puesto creado: '{seat.Name}'.");
         return seat;
     }
 
     public Seat Update(Guid id, Seat changes)
+    {
+        using var operation = _operations.Enter(id);
+        RequireRetired(id);
+        lock (_saveLock) return UpdateCore(id, changes);
+    }
+
+    private Seat UpdateCore(Guid id, Seat changes)
     {
         var seat = Require(id);
         if (string.IsNullOrWhiteSpace(changes.Name)) throw new ArgumentException(BackendText.Get("error.seatName"));
@@ -263,10 +304,15 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
 
     public void Delete(Guid id)
     {
+        using var operation = _operations.Enter(id);
         var seat = Require(id);
-        if (seat.State == SeatState.Running) Stop(id);
-        _seats.TryRemove(id, out _);
-        Save();
+        if (seat.State is SeatState.Running or SeatState.Starting || _activeSeats.ContainsKey(id)) StopCore(id);
+        RequireRetired(id);
+        lock (_saveLock)
+        {
+            _seats.TryRemove(id, out _);
+            Save();
+        }
         Logger.Log($"[Seats] Puesto borrado: '{seat.Name}'.");
     }
 
@@ -274,16 +320,27 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
 
     public void Start(Guid id)
     {
-        var seat = Require(id);
-        if (seat.State == SeatState.Running) return;
+        var operation = _operations.Enter(id);
+        try
+        {
+            var seat = Require(id);
+            if (seat.State == SeatState.Running) { operation.Dispose(); return; }
+            var session = PrepareStart(seat);
+            _ = Task.Run(() => { using (operation) DoStart(seat, session); });
+        }
+        catch { operation.Dispose(); throw; }
+    }
+
+    private StreamSession PrepareStart(Seat seat)
+    {
+        RequireRetired(seat.Id);
         if (seat.SessionId is not { } sessionId) throw new InvalidOperationException(BackendText.Get("error.assigned"));
         var session = sessions.Get(sessionId) ?? throw new InvalidOperationException(BackendText.Get("error.assigned"));
-        // Una sesión en una compuesta en marcha ya se ve en su stream, a otro tamaño.
         if (session.CompositeOf is not null) throw new InvalidOperationException(BackendText.Get("error.compositeInUse", session.Name));
-
         seat.State = SeatState.Starting;
         seat.ErrorMessage = null;
-        _ = Task.Run(() => DoStart(seat, session));
+        Interlocked.Increment(ref _generation);
+        return session;
     }
 
     private void DoStart(Seat seat, StreamSession session)
@@ -297,8 +354,10 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
                 sessions.Start(session.Id);
             }
             WaitSessionRunning(session);
+            int generation = Volatile.Read(ref session.LifecycleGeneration);
+            var binding = RequireRunningGeneration(session, generation);
 
-            // 2. Modo exclusivo: la sesión deja de servirse por Moonlight/WebRTC.
+            // 2. Modo exclusivo: la sesión deja de servirse por Moonlight/Artemis.
             if (seat.ExclusiveSession)
                 sessions.PauseSunshine(session.Id, $"puesto '{seat.Name}'");
 
@@ -340,22 +399,30 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             foreach (var d in seat.Devices.Where(d => !DeviceTopology.IsPortPresent(d.UsbPort)))
                 Logger.Warning($"[Seats] '{seat.Name}': no hay nada conectado en el puerto de '{d.Label}' ({d.Kind}, {d.UsbPort}). " +
                                "Si lo cambiaste de puerto, de hub o de dock, vuelve a asignarlo.");
+            RequireRunningGeneration(session, generation, binding);
             ReserveDevices(seat, session.RdpSessionId);
 
             // 6. Lanzar agente en la sesión y presentador en la consola.
-            //    El agente corre como SYSTEM en la sesión (AgentAsSystem). Si el puesto pide
-            //    contraseña, además se bloquea la sesión antes de enseñar nada.
+            //    Si el puesto pide contraseña, el agente corre como SYSTEM en la sesión: es la única
+            //    forma de capturar la pantalla de bloqueo (escritorio seguro) e inyectarle el teclado.
             bool requiresLogin = RequiresLogin(seat, session);
-            var activeSession = OpenPresentation(seat, session.RdpSessionId, asSystem: AgentAsSystem, agentArgs: "",
+            var activeSession = OpenPresentation(seat, session.RdpSessionId, asSystem: requiresLogin, agentArgs: "",
                 // Antes de que el monitor muestre nada: el puesto arranca en la pantalla de bloqueo.
-                beforePresenter: requiresLogin ? () => LockSession(seat, session) : null);
+                beforePresenter: requiresLogin ? () => LockSession(seat, session) : null,
+                binding: binding, verify: () => RequireRunningGeneration(session, generation, binding));
+            activeSession.StreamGeneration = generation;
+            activeSession.WindowsSession = session.RdpSessionId;
+            activeSession.LogonBinding = binding;
             _activeSeats[seat.Id] = activeSession;
+            RequireRunningGeneration(session, generation, binding);
             StartBridge(activeSession, seat);
 
             // 7. Ratones y teclados del puesto: fuera de la consola (WinUSB) y directos a la sesión.
             CaptureInputDevices(seat, activeSession);
+            RequireRunningGeneration(session, generation, binding);
             //    Y sus mandos: fuera de Windows (WinUSB) y a la sesión como mando virtual OsmsPad.
             CaptureGamepads(seat, activeSession, session.RdpSessionId);
+            RequireRunningGeneration(session, generation, binding);
 
             // El bloqueo de la consola puede tapar los monitores de los puestos;
             // no deshabilitar las políticas de bloqueo del usuario para evitarlo.
@@ -378,51 +445,72 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         }
         catch (Exception ex)
         {
+            Logger.Error($"[Seats] '{seat.Name}' no pudo arrancar: {ex.Message}");
+            try { StopCore(seat.Id); } catch { /* best effort */ }
             seat.State = SeatState.Error;
             seat.ErrorMessage = ex.Message;
-            Logger.Error($"[Seats] '{seat.Name}' no pudo arrancar: {ex.Message}");
-            try { Stop(seat.Id); } catch { /* best effort */ }
         }
     }
 
     /// <summary>Agente de captura recién conectado y las texturas que comparte.</summary>
-    private sealed record AgentLink(NamedPipeServerStream Server, SeatChannel Channel, int Pid,
+    private sealed record AgentLink(NamedPipeServerStream Server, SeatChannel Channel, SafeProcessHandle Process,
                                     int Width, int Height, uint LuidLow, int LuidHigh, long[] Handles);
 
     /// <summary>Lanza el agente en una sesión de Windows y espera a que comparta sus texturas.</summary>
-    private AgentLink LaunchAgent(Seat seat, uint windowsSession, bool asSystem, string agentArgs)
+    private AgentLink LaunchAgent(Seat seat, uint windowsSession, bool asSystem, string agentArgs,
+                                  RdpSessionCreator.RdpLogonBinding? binding = null)
     {
         Status(seat, "Iniciando agente de captura e imagen...");
+        var identity = binding ?? HandleBroker.CaptureConsole();
+        if (identity.SessionId != windowsSession) throw new InvalidOperationException("Agent logon does not match its destination.");
+        void VerifyLogon()
+        {
+            if (binding is not null) RdpSessionCreator.RequireBoundLogon(binding, windowsSession);
+            else HandleBroker.RequireConsole(identity);
+        }
         var agentPipe = SeatPipes.NewName("agent");
-        var agentServer = SeatPipes.CreateServer(agentPipe);
+        var agentServer = SeatPipes.CreateServer(agentPipe, asSystem
+            ? new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) : identity.AccountSid);
+        SafeProcessHandle? launched = null;
         try
         {
+            VerifyLogon();
             int agentPid = new ProcessInSession().LaunchInSession(
                 windowsSession,
                 Environment.ProcessPath!,
                 $"--seat-agent {agentPipe} {agentArgs}".TrimEnd(),
-                asSystem: asSystem);
+                asSystem: asSystem,
+                expectedAccountSid: asSystem ? null : identity.AccountSid,
+                expectedLogonId: asSystem ? null : identity.LogonId, retainProcessHandle: h => launched = h);
+            var process = launched ?? throw new InvalidOperationException("Agent process handle was not retained.");
 
             using var agentTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            SeatPipes.AcceptFrom(agentServer, pid => pid == agentPid, "agente", agentTimeoutCts.Token);
+            SeatPipes.AcceptFrom(agentServer, pid => pid == agentPid && HandleBroker.IsLivePeer(process, pid) && SeatPipes.ClientInSession(agentServer, windowsSession), "agente", agentTimeoutCts.Token);
             var agentChannel = new SeatChannel(agentServer);
 
-            var texturesMsg = agentChannel.Receive();
-            if (texturesMsg is null || texturesMsg.Value.Type != SeatMsg.Json)
-                throw new InvalidOperationException("El agente no envió la configuración de texturas.");
-
-            var texJson = SeatChannel.ParseJson(texturesMsg.Value.Data);
-            return new AgentLink(agentServer, agentChannel, agentPid,
-                texJson["width"]?.GetValue<int>() ?? 1920,
-                texJson["height"]?.GetValue<int>() ?? 1080,
-                texJson["luidLow"]?.GetValue<uint>() ?? 0,
-                texJson["luidHigh"]?.GetValue<int>() ?? 0,
-                texJson["handles"]?.AsArray().Select(h => h!.GetValue<long>()).ToArray()
-                    ?? throw new InvalidOperationException("El agente no proporcionó handles de texturas."));
+            var texJson = agentChannel.ReceiveHandshakeAsync(agentTimeoutCts.Token).GetAwaiter().GetResult();
+            if (texJson["op"]?.GetValue<string>() != "textures")
+                throw new InvalidDataException("Invalid agent texture announcement.");
+            int width = texJson["width"]?.GetValue<int>() ?? 0;
+            int height = texJson["height"]?.GetValue<int>() ?? 0;
+            if (width is < 1 or > 16384 || height is < 1 or > 16384 ||
+                texJson["handles"] is not JsonArray { Count: 3 } handles)
+                throw new InvalidDataException("Invalid agent texture dimensions or ring size.");
+            var values = handles.Select(h => h!.GetValue<long>()).ToArray();
+            if (values.Any(h => h <= 0) || values.Distinct().Count() != values.Length)
+                throw new InvalidDataException("Invalid agent texture handles.");
+            uint luidLow = texJson["luidLow"]?.GetValue<uint>() ?? 0;
+            int luidHigh = texJson["luidHigh"]?.GetValue<int>() ?? 0;
+            if (!HandleBroker.ValidAdapter(luidLow, luidHigh))
+                throw new InvalidDataException("Missing agent adapter identity.");
+            VerifyLogon();
+            if (!HandleBroker.IsLivePeer(process, agentPid)) throw new InvalidOperationException("Agent exited during handshake.");
+            return new AgentLink(agentServer, agentChannel, process, width, height,
+                luidLow, luidHigh, values);
         }
         catch
         {
-            agentServer.Dispose();
+            try { agentServer.Dispose(); } finally { launched?.Dispose(); }
             throw;
         }
     }
@@ -436,69 +524,98 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// <param name="beforePresenter">Se ejecuta con el agente ya capturando y antes de mostrar nada.</param>
     /// <param name="extraInit">Campos añadidos al mensaje init del presentador.</param>
     private ActiveSeatSession OpenPresentation(Seat seat, uint windowsSession, bool asSystem, string agentArgs,
-                                               Action? beforePresenter = null, JsonObject? extraInit = null)
+                                               Action? beforePresenter = null, JsonObject? extraInit = null,
+                                               RdpSessionCreator.RdpLogonBinding? binding = null, Action? verify = null)
     {
-        var agent = LaunchAgent(seat, windowsSession, asSystem, agentArgs);
-        var (agentServer, agentChannel, agentPid, width, height, luidLow, luidHigh, agentHandles) = agent;
+        verify?.Invoke();
+        var agent = LaunchAgent(seat, windowsSession, asSystem, agentArgs, binding);
+        var (agentServer, agentChannel, agentProcess, width, height, luidLow, luidHigh, agentHandles) = agent;
 
-        beforePresenter?.Invoke();
-
-        // Preparar tubería para SeatHost
-        var hostPipe = SeatPipes.NewName("host");
-        var hostServer = SeatPipes.CreateServer(hostPipe);
-
-        Status(seat, "Iniciando presentador en la consola...");
-        SeatHostControl.RequestOpenSeat(seat.Id, hostPipe, seat.Monitor, seat.AudioOutId, seat.Devices);
-
-        // El presentador (icono de bandeja o --seat-host) corre en la consola. Las texturas,
-        // que muestran el escritorio de la sesión, se duplican al proceso que está realmente
-        // al otro lado de la tubería, no al PID que diga el mensaje.
-        using var hostTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-        int hostPid = SeatPipes.AcceptFrom(hostServer, LocalCaller.IsInConsoleSession, "presentador", hostTimeoutCts.Token);
-        var hostChannel = new SeatChannel(hostServer);
-
-        var hostReadyMsg = hostChannel.Receive();
-        if (hostReadyMsg is null || hostReadyMsg.Value.Type != SeatMsg.Json)
-            throw new InvalidOperationException("El presentador no envió confirmación.");
-
-        // Duplicar handles de textura: agentPid -> hostPid
-        var dupHandles = new long[agentHandles.Length];
-        for (int i = 0; i < agentHandles.Length; i++)
+        NamedPipeServerStream? hostServer = null;
+        SafeProcessHandle? hostProcess = null;
+        try
         {
-            IntPtr dup = HandleBroker.DuplicateHandleTo(agentPid, new IntPtr(agentHandles[i]), hostPid);
-            dupHandles[i] = dup.ToInt64();
+            beforePresenter?.Invoke();
+
+            // Preparar tubería para SeatHost
+            var hostPipe = SeatPipes.NewName("host");
+            var console = HandleBroker.CaptureConsole();
+            hostServer = SeatPipes.CreateServer(hostPipe, console.AccountSid);
+
+            Status(seat, "Iniciando presentador en la consola...");
+            hostProcess = SeatHostControl.RequestOpenSeat(seat.Id, hostPipe, seat.Monitor, seat.AudioOutId, seat.Devices, console);
+
+            // El presentador (icono de bandeja o --seat-host) corre en la consola. Las texturas,
+            // que muestran el escritorio de la sesión, se duplican al proceso que está realmente
+            // al otro lado de la tubería, no al PID que diga el mensaje.
+            using var hostTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            SeatPipes.AcceptFrom(hostServer, pid => HandleBroker.IsLivePeer(hostProcess, pid) && SeatPipes.ClientInSession(hostServer, console.SessionId), "presentador", hostTimeoutCts.Token);
+            var hostChannel = new SeatChannel(hostServer);
+
+            var hostReady = hostChannel.ReceiveHandshakeAsync(hostTimeoutCts.Token).GetAwaiter().GetResult();
+            if (hostReady["op"]?.GetValue<string>() != "ready")
+                throw new InvalidDataException("Invalid presenter handshake.");
+
+            verify?.Invoke();
+            HandleBroker.RequirePresenter(hostProcess, console);
+            // Duplicate only between the retained process objects.
+            using var delivery = HandleBroker.BeginTextureDelivery(hostProcess, hostTimeoutCts.Token);
+            verify?.Invoke();
+            HandleBroker.RequirePresenter(hostProcess, console);
+            var dupHandles = delivery.StageRing(agentProcess, agentHandles, luidLow, luidHigh);
+
+            // Enviar handles duplicados y configuración inicial a SeatHost
+            var transfer = new TextureTransferAck();
+            var init = new JsonObject
+            {
+                ["op"] = "init",
+                ["transferId"] = transfer.Id.ToString("N"),
+                ["seatId"] = seat.Id.ToString(),
+                ["width"] = width,
+                ["height"] = height,
+                ["luidLow"] = luidLow,
+                ["luidHigh"] = luidHigh,
+                ["handles"] = new JsonArray(dupHandles.Select(h => (JsonNode)h).ToArray()),
+                // El presentador independiente (--seat-host, sin TrayApp) solo sabe esto por aquí.
+                ["monitor"] = seat.Monitor is not null ? JsonSerializer.SerializeToNode(seat.Monitor) : null,
+                ["audioOutId"] = seat.AudioOutId,
+                ["devices"] = JsonSerializer.SerializeToNode(seat.Devices),
+            };
+            foreach (var (k, v) in extraInit ?? []) init[k] = v?.DeepClone();
+            hostTimeoutCts.Token.ThrowIfCancellationRequested();
+            delivery.MarkPublished();
+            hostChannel.SendControlJson(init);
+            transfer.Acknowledge(hostChannel.ReceiveHandshakeAsync(hostTimeoutCts.Token).GetAwaiter().GetResult());
+            delivery.MarkAcknowledged();
+            verify?.Invoke();
+            HandleBroker.RequirePresenter(hostProcess, console);
+
+            return new ActiveSeatSession
+            {
+                AgentServer = agentServer,
+                AgentChannel = agentChannel,
+                HostServer = hostServer,
+                HostChannel = hostChannel,
+                Cts = new CancellationTokenSource(),
+                AgentProcess = agentProcess,
+                HostProcess = hostProcess,
+                ConsoleBinding = console,
+                Width = width,
+                Height = height,
+                LuidLow = luidLow,
+                LuidHigh = luidHigh,
+            };
         }
-
-        // Enviar handles duplicados y configuración inicial a SeatHost
-        var init = new JsonObject
+        catch
         {
-            ["op"] = "init",
-            ["seatId"] = seat.Id.ToString(),
-            ["width"] = width,
-            ["height"] = height,
-            ["luidLow"] = luidLow,
-            ["luidHigh"] = luidHigh,
-            ["handles"] = new JsonArray(dupHandles.Select(h => (JsonNode)h).ToArray()),
-            // El presentador independiente (--seat-host, sin TrayApp) solo sabe esto por aquí.
-            ["monitor"] = seat.Monitor is not null ? JsonSerializer.SerializeToNode(seat.Monitor) : null,
-            ["audioOutId"] = seat.AudioOutId,
-            ["devices"] = JsonSerializer.SerializeToNode(seat.Devices),
-        };
-        foreach (var (k, v) in extraInit ?? []) init[k] = v?.DeepClone();
-        hostChannel.SendJson(init);
-
-        return new ActiveSeatSession
-        {
-            AgentServer = agentServer,
-            AgentChannel = agentChannel,
-            HostServer = hostServer,
-            HostChannel = hostChannel,
-            Cts = new CancellationTokenSource(),
-            AgentPid = agentPid,
-            HostPid = hostPid,
-            Width = width,
-            Height = height,
-        };
+            // Failed verification/handshake before publication must not leave
+            // a live agent or presenter waiting on an orphaned server pipe.
+            try { hostServer?.Dispose(); } finally
+            {
+                try { agentServer.Dispose(); } finally { hostProcess?.Dispose(); agentProcess.Dispose(); }
+            }
+            throw;
+        }
     }
 
     /// <param name="disconnectedFromSeat">
@@ -525,6 +642,12 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
 
     public void Stop(Guid id, bool disconnectedFromSeat = false, bool restarting = false)
     {
+        using var operation = _operations.Enter(id);
+        StopCore(id, disconnectedFromSeat, restarting);
+    }
+
+    private void StopCore(Guid id, bool disconnectedFromSeat = false, bool restarting = false)
+    {
         var seat = Require(id);
 
         // Ganchos de extensiones: con el puesto y su sesión aún en marcha.
@@ -540,20 +663,19 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
 
         if (_activeSeats.TryRemove(id, out var active))
         {
+            _retiringSeats[id] = active.Retirement;
+            _ = active.Retirement.ContinueWith(_ => Interlocked.Increment(ref _generation), TaskScheduler.Default);
             active.Dispose();
-            foreach (var node in active.Captured)
-                UsbCapture.Release(node);
         }
-        if (_reservedPorts.TryRemove(id, out var reserved))
-            foreach (var port in reserved)
-                SeatDeviceAccess.Free(port);
+        if (_reservedPorts.TryRemove(id, out var reserved)) reserved.Dispose();
         SeatHostControl.RequestCloseSeat(id);
 
         // Con pantalla dividida, el monitor sigue en el escritorio mientras la otra mitad esté en uso.
         if (seat.Monitor is { } mon && !restarting && !SharesMonitorWithActiveSeat(seat))
             ConsoleDisplay.Deactivate(mon.DevicePath);
 
-        if (seat.SessionId is { } sid && !restarting)
+        if (seat.SessionId is { } sid && !restarting &&
+            (active is null || sessions.Get(sid) is { } ownedStream && MatchesPresentation(active, ownedStream)))
         {
             // Devolver la sesión a su resolución propia si el puesto la cambió.
             if ((_resized.TryRemove(seat.Id, out _) | disconnectedFromSeat) && sessions.Get(sid) is { State: SessionState.Running } s)
@@ -565,7 +687,9 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         }
 
         seat.State = SeatState.Stopped;
-        seat.StatusDetail = disconnectedFromSeat ? "Desconectado desde el puesto. Enciéndelo de nuevo desde OpenStreamMS." : null;
+        seat.StatusDetail = _retiringSeats.TryGetValue(id, out var retirement) && !retirement.IsCompletedSuccessfully
+            ? "Peripheral retirement pending or failed; retry only after completion."
+            : disconnectedFromSeat ? "Desconectado desde el puesto. Enciéndelo de nuevo desde OpenStreamMS." : null;
         if (!restarting && !_seats.Values.Any(s => s.State is SeatState.Running or SeatState.Starting))
             ConsoleLockGuard.Release();
         Interlocked.Increment(ref _generation);   // los mandos del puesto vuelven a la consola
@@ -574,11 +698,11 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         // Si quedan puestos en el principal, la consola vuelve con la parte que ahora quede libre.
         if (!restarting && seat.Monitor is { } m &&
             _seats.Values.FirstOrDefault(s => s.Id != id && s.State == SeatState.Running && s.Monitor?.DevicePath == m.DevicePath) is { } other)
-            _ = Task.Run(() => TryStartConsoleArea(other.Monitor!));
+            TryStartConsoleArea(other.Monitor!);
     }
 
     /// <summary>Puertos reservados por ACL para cada puesto encendido (ver <see cref="SeatDeviceAccess"/>).</summary>
-    private readonly ConcurrentDictionary<Guid, List<string>> _reservedPorts = new();
+    private readonly ConcurrentDictionary<Guid, SeatDeviceAccess.Reservation> _reservedPorts = new();
 
     /// <summary>El mando de ese puerto se puede sacar de Windows y leer desde aquí (ver <see cref="CaptureGamepads"/>).</summary>
     private static bool CanCapturePad(string usbPort) =>
@@ -601,8 +725,12 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             return;
         }
         Status(seat, "Separando los mandos del puesto…");
-        active.Pads = new Gamepad.SeatPadCapture(seat.Name, windowsSession, ports);
-        active.Pads.Start();
+        lock (active.DeviceGate)
+        {
+            active.RequireOpen();
+            active.Pads = new Gamepad.SeatPadCapture(seat.Name, windowsSession, ports);
+            active.Pads.Start();
+        }
     }
 
     /// <summary>
@@ -626,9 +754,16 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             return;
         }
         Status(seat, "Reservando los dispositivos USB del puesto…");
+        var reservation = new SeatDeviceAccess.Reservation();
+        // Publish the lifecycle before changing devices, so a concurrent stop
+        // can retire it even if the first reservation has not yet started.
+        if (!_reservedPorts.TryAdd(seat.Id, reservation))
+        {
+            reservation.Dispose();
+            throw new InvalidOperationException("A device reservation lifecycle is already tracked for this seat.");
+        }
         foreach (var port in ports)
-            SeatDeviceAccess.Reserve(port, sid, seat.Name);
-        _reservedPorts[seat.Id] = ports;
+            reservation.Reserve(port, sid, seat.Name);
     }
 
     /// <summary>
@@ -644,33 +779,44 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
         if (nodes.Count == 0) return;
 
         Status(seat, "Separando el ratón y el teclado del puesto…");
-        foreach (var node in nodes)
+        lock (active.DeviceGate)
         {
-            if (!UsbCapture.Capture(node))
+            active.RequireOpen();
+            foreach (var node in nodes)
             {
-                Logger.Warning($"[Seats] '{seat.Name}': {node} sigue compartido con la consola (Raw Input).");
-                continue;
+                if (!UsbCapture.Capture(node, active.CaptureOwner))
+                {
+                    Logger.Warning($"[Seats] '{seat.Name}': {node} sigue compartido con la consola (Raw Input).");
+                    continue;
+                }
+                active.Captured.Add(node);
+                AddInputReader(seat, active, node);
             }
-            active.Captured.Add(node);
-            int sent = 0;
-            bool failLogged = false;
-            active.Readers.Add(new UsbHidReader(node, ev =>
-            {
-                try
-                {
-                    ev.Qpc = Stopwatch.GetTimestamp();   // el informe acaba de llegar del aparato
-                    active.AgentChannel.Send(SeatMsg.Input, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref ev, 1)));
-                    if (++sent is 1 or 100 or 1000)
-                        Logger.Log($"[SeatUsb] {sent} evento(s) enviados al agente de '{seat.Name}' (último: tipo={ev.Kind} flags={ev.Flags:X} dx={ev.Dx} dy={ev.Dy}).");
-                }
-                catch (Exception ex) when (!active.Cts.IsCancellationRequested)
-                {
-                    if (!failLogged) { failLogged = true; Logger.Warning($"[SeatUsb] No se pudo enviar la entrada al agente de '{seat.Name}': {ex.Message}"); }
-                }
-                catch { /* el puesto se está apagando */ }
-            }));
         }
         Logger.Log($"[Seats] '{seat.Name}': {active.Captured.Count} de {nodes.Count} interfaz(es) de entrada separadas de la consola.");
+    }
+
+    // Called under DeviceGate. Never retarget a running reader to a newer agent.
+    private static void AddInputReader(Seat seat, ActiveSeatSession active, string node)
+    {
+        var channel = active.AgentChannel;
+        int sent = 0;
+        bool failLogged = false;
+        active.Readers.Add(new UsbHidReader(node, ev =>
+        {
+            try
+            {
+                ev.Qpc = Stopwatch.GetTimestamp();
+                channel.Send(SeatMsg.Input, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref ev, 1)));
+                if (++sent is 1 or 100 or 1000)
+                    Logger.Log($"[SeatUsb] {sent} evento(s) enviados al agente de '{seat.Name}' (sin datos de entrada).");
+            }
+            catch (Exception ex) when (!active.Cts.IsCancellationRequested)
+            {
+                if (!failLogged) { failLogged = true; Logger.Warning($"[SeatUsb] No se pudo enviar la entrada al agente de '{seat.Name}': {ex.Message}"); }
+            }
+            catch { /* el puesto se está apagando */ }
+        }));
     }
 
     // ── Parte de la consola ─────────────────────────────────────────────────────
@@ -822,24 +968,18 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     private bool RequiresLogin(Seat seat, StreamSession session) =>
         seat.ExclusiveSession && !session.Isolated && !UsesConsoleUser(seat.SessionId);
 
-    /// <summary>
-    /// El agente del puesto corre siempre como SYSTEM dentro de la sesión. Con el usuario de la
-    /// sesión (integridad media) Windows no le deja mandar teclado y ratón a una ventana elevada
-    /// ("Ejecutar como administrador") ni entrar en el escritorio seguro del UAC o del bloqueo:
-    /// el puesto se quedaba congelado mientras la ventana elevada tenía el foco (#101). Ya era
-    /// así en los puestos que piden contraseña y en la mitad de la consola.
-    /// </summary>
-    private const bool AgentAsSystem = true;
-
     /// <summary>Bloquea la sesión del puesto desde dentro (LockWorkStation con el usuario de la sesión).</summary>
     private void LockSession(Seat seat, StreamSession session)
     {
         try
         {
             Status(seat, "Bloqueando la sesión: el puesto pedirá la contraseña…");
-            new ProcessInSession().LaunchInSession(session.RdpSessionId,
+            var binding = session.RdpLogon ?? throw new InvalidOperationException("Missing bound logon for seat lock.");
+            RdpSessionCreator.RequireBoundLogon(binding, session.RdpSessionId);
+            new ProcessInSession().LaunchInSession(binding.SessionId,
                 Path.Combine(Environment.SystemDirectory, "rundll32.exe"), "user32.dll,LockWorkStation",
-                waitForExit: true, waitTimeoutMs: 5000);
+                waitForExit: true, waitTimeoutMs: 5000,
+                expectedAccountSid: binding.AccountSid, expectedLogonId: binding.LogonId);
             Logger.Log($"[Seats] '{seat.Name}': sesión bloqueada; pedirá la contraseña de '{session.Username}'.");
         }
         catch (Exception ex)
@@ -871,12 +1011,34 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// Pulsar Desconectar (o cerrar sesión) dentro de un puesto lo apaga entero: monitor fuera,
     /// ratón y teclado devueltos a la consola, y queda apagado hasta que se encienda desde aquí.
     /// </summary>
+    private static bool PresenterStillCurrent(ActiveSeatSession presentation)
+    {
+        try
+        {
+            HandleBroker.RequireConsole(presentation.ConsoleBinding);
+            _ = HandleBroker.LivePid(presentation.HostProcess);
+            return true;
+        }
+        catch (Exception) { return false; }
+    }
+
     private void WatchSeatSessions()
     {
+        lock (_consoleHalfLock)
+        {
+            if (_consoleHalf?.Active is { } half && !PresenterStillCurrent(half))
+                try { StopConsoleHalf(); } catch (Exception ex) { Logger.Warning($"[Seats] Console presentation cleanup failed: {ex.Message}"); }
+        }
         foreach (var seat in _seats.Values)
         {
             TrackSeatWindowsSession(seat);
             if (_sessionRestarting.ContainsKey(seat.Id)) { _disconnectedSince.TryRemove(seat.Id, out _); continue; }
+            if (seat.State == SeatState.Running && _activeSeats.TryGetValue(seat.Id, out var presentation) &&
+                (!PresenterStillCurrent(presentation) || seat.SessionId is not { } observedId || sessions.Get(observedId) is not { } observed || !MatchesPresentation(presentation, observed)))
+            {
+                OnPresentationLost(seat, presentation, null, "stream or console lifecycle changed outside the seat", presentation.StreamGeneration);
+                continue;
+            }
             if (seat.State != SeatState.Running || seat.SessionId is not { } sid ||
                 sessions.Get(sid) is not { RdpSessionId: > 0 } session || IsSessionConnected(session.RdpSessionId))
             {
@@ -888,7 +1050,13 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
 
             _disconnectedSince.TryRemove(seat.Id, out _);
             Logger.Log($"[Seats] '{seat.Name}': su sesión se desconectó desde el puesto; se apaga hasta que se encienda desde OpenStreamMS.");
-            try { Stop(seat.Id, disconnectedFromSeat: true); }
+            try
+            {
+                using var operation = _operations.Enter(seat.Id);
+                if (ReferenceEquals(Get(seat.Id), seat) && seat.State == SeatState.Running &&
+                    ReferenceEquals(sessions.Get(sid), session) && !IsSessionConnected(session.RdpSessionId))
+                    StopCore(seat.Id, disconnectedFromSeat: true);
+            }
             catch (Exception ex) { Logger.Warning($"[Seats] '{seat.Name}': no se pudo apagar tras la desconexión: {ex.Message}"); }
         }
     }
@@ -897,10 +1065,16 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// Sube <see cref="Generation"/> si la sesión de Windows de un puesto encendido cambia, para
     /// que GamepadSessionIsolation mueva sus mandos al momento en vez de en su rescan de 30 s.
     /// </summary>
+    private static bool MatchesPresentation(ActiveSeatSession active, StreamSession session) =>
+        session.State == SessionState.Running && session.RdpSessionId != 0 &&
+        active.StreamGeneration == Volatile.Read(ref session.LifecycleGeneration) && active.WindowsSession == session.RdpSessionId &&
+        (session.Local || active.LogonBinding is not null && active.LogonBinding == session.RdpLogon);
+
     private void TrackSeatWindowsSession(Seat seat)
     {
         uint current = seat.State == SeatState.Running && seat.SessionId is { } sid &&
-                       sessions.Get(sid) is { State: SessionState.Running, RdpSessionId: > 0 } s ? s.RdpSessionId : 0;
+                       sessions.Get(sid) is { } s && !_sessionRestarting.ContainsKey(seat.Id) &&
+                       _activeSeats.TryGetValue(seat.Id, out var active) && MatchesPresentation(active, s) ? active.WindowsSession : 0;
         if (current == 0)
         {
             _seatWindowsSession.TryRemove(seat.Id, out _);
@@ -917,35 +1091,46 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// El presentador avisa de que el monitor del puesto cambió de tamaño (PIP, otro modo):
     /// se rehace el puesto sin apagar el monitor, y al encenderse la sesión toma su modo nuevo.
     /// </summary>
-    private void Readjust(Guid id)
+    private void Readjust(Guid id, ActiveSeatSession expected)
     {
-        if (!_readjusting.TryAdd(id, 0)) return;
         try
         {
+            using var operation = _operations.Enter(id);
             var seat = Require(id);
-            if (seat.State != SeatState.Running) return;
-            Logger.Log($"[Seats] '{seat.Name}': el monitor cambió de modo; se reajusta la sesión.");
-            Stop(id, restarting: true);
-            Start(id);
+            if (seat.State != SeatState.Running || !_activeSeats.TryGetValue(id, out var current) || !ReferenceEquals(current, expected)) return;
+            if (!_sessionRestarting.TryAdd(id, 0)) return;
+            Interlocked.Increment(ref _generation);
+            try
+            {
+                Logger.Log($"[Seats] '{seat.Name}': el monitor cambió de modo; se reajusta la sesión.");
+                StopCore(id, restarting: true);
+                if (_retiringSeats.TryGetValue(id, out var retirement) && !retirement.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Peripheral retirement is incomplete; readjust refused.");
+                DoStart(seat, PrepareStart(seat));
+            }
+            finally
+            {
+                _sessionRestarting.TryRemove(id, out _);
+                Interlocked.Increment(ref _generation);
+            }
         }
         catch (Exception ex) { Logger.Warning($"[Seats] No se pudo reajustar el puesto: {ex.Message}"); }
-        finally { _readjusting.TryRemove(id, out _); }
     }
-
-    private readonly ConcurrentDictionary<Guid, byte> _readjusting = new();
 
     /// <summary>Agente -> Anfitrión (vídeo, audio, cursor, control), con el agente que haya ahora.</summary>
     private void StartAgentBridge(ActiveSeatSession active, Seat seat)
     {
         var channel = active.AgentChannel;
-        Task.Run(() =>
+        active.AgentBridge = Task.Run(() =>
         {
             try
             {
                 while (!active.Cts.IsCancellationRequested)
                 {
-                    var msg = channel.Receive();
+                    var msg = channel.Receive(SeatBridgePolicy.AgentHeader);
                     if (msg is null) break;
+                    if (!SeatBridgePolicy.AgentPayload(msg.Value.Type, msg.Value.Data))
+                        throw new InvalidDataException("Unauthorized agent message.");
                     active.HostChannel.Send(msg.Value.Type, msg.Value.Data);
                 }
             }
@@ -953,11 +1138,11 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             finally
             {
                 // Un agente sustituido (reinicio de la sesión del puesto) no apaga el puesto.
-                if (seat.State == SeatState.Running && !active.Cts.IsCancellationRequested &&
-                    ReferenceEquals(channel, active.AgentChannel) && !_sessionRestarting.ContainsKey(seat.Id))
+                if (!active.Cts.IsCancellationRequested &&
+                    ReferenceEquals(channel, active.AgentChannel))
                 {
                     Logger.Warning($"[Seats] '{seat.Name}': el agente de sesión se desconectó.");
-                    OnPresentationLost(seat, "se cerró el agente de captura de la sesión");
+                    OnPresentationLost(seat, active, channel, "se cerró el agente de captura de la sesión");
                 }
             }
         }, active.Cts.Token);
@@ -974,27 +1159,37 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
             {
                 while (!active.Cts.IsCancellationRequested)
                 {
-                    var msg = active.HostChannel.Receive();
+                    var msg = active.HostChannel.Receive(SeatBridgePolicy.HostHeader);
                     if (msg is null) break;
-                    if (msg.Value.Type == SeatMsg.Json &&
-                        SeatChannel.ParseJson(msg.Value.Data)["op"]?.GetValue<string>() == "monitor_mode")
+                    if (msg.Value.Type == SeatMsg.Json)
                     {
+                        var control = SeatChannel.ParseJson(msg.Value.Data);
+                        if (control["op"]?.GetValue<string>() == "textures_opened")
+                        {
+                            active.AcknowledgeTransfer(control);
+                            continue;
+                        }
+                        if (!SeatBridgePolicy.HostMonitorMode(control))
+                            throw new InvalidDataException("Unauthorized presenter control message.");
                         // Para el servicio, no para el agente. Fuera de este hilo: Stop cierra el canal.
-                        _ = Task.Run(() => Readjust(seat.Id));
+                        _ = Task.Run(() => Readjust(seat.Id, active));
                         continue;
                     }
-                    // Durante el reinicio de la sesión no hay agente: la entrada se pierde, el puesto sigue.
-                    try { active.AgentChannel.Send(msg.Value.Type, msg.Value.Data); }
+                    // Snapshot the destination before checking restart intent; never
+                    // redirect a pending input write to a newly attached agent.
+                    var channel = active.AgentChannel;
+                    if (msg.Value.Type == SeatMsg.Input && _sessionRestarting.ContainsKey(seat.Id)) continue;
+                    try { channel.Send(msg.Value.Type, msg.Value.Data); }
                     catch (Exception) when (_sessionRestarting.ContainsKey(seat.Id)) { }
                 }
             }
             catch { }
             finally
             {
-                if (seat.State == SeatState.Running && !active.Cts.IsCancellationRequested)
+                if (!active.Cts.IsCancellationRequested)
                 {
                     Logger.Warning($"[Seats] '{seat.Name}': el presentador de la consola se desconectó.");
-                    OnPresentationLost(seat, "se cerró el presentador de la consola (icono de bandeja)");
+                    OnPresentationLost(seat, active, null, "se cerró el presentador de la consola (icono de bandeja)");
                 }
             }
         }, active.Cts.Token);
@@ -1007,64 +1202,178 @@ public sealed partial class SeatManager(StreamSessionService sessions) : Backgro
     /// monitor físico vuelve a ser el principal). Se enciende de nuevo desde OpenStreamMS.
     /// Los cortes pedidos (Stop, Readjust) cancelan antes el puente y no llegan aquí.
     /// </summary>
-    private void OnPresentationLost(Seat seat, string why)
+    private void OnPresentationLost(Seat seat, ActiveSeatSession expected, SeatChannel? expectedAgent, string why, int? expectedGeneration = null)
     {
-        // Al cerrarse el icono de bandeja se cortan a la vez el agente y el presentador: un solo apagado.
-        if (!_lost.TryAdd(seat.Id, 0)) return;
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
-                if (_consoleHalf?.Presentation == seat)
+                lock (_consoleHalfLock)
                 {
-                    Logger.Warning($"[Seats] La mitad de la consola se quedó sin imagen ({why}); la consola recupera su monitor.");
-                    StopConsoleHalf();
-                    return;
+                    if (_consoleHalf is { } half && ReferenceEquals(half.Presentation, seat) && ReferenceEquals(half.Active, expected))
+                    {
+                        StopConsoleHalf();
+                        return;
+                    }
                 }
-                if (!_seats.ContainsKey(seat.Id) || seat.State != SeatState.Running) return;
+                await _operations.WhenIdle(seat.Id);
+                using var operation = _operations.Enter(seat.Id);
+                if (!ReferenceEquals(Get(seat.Id), seat) || seat.State != SeatState.Running ||
+                    !_activeSeats.TryGetValue(seat.Id, out var current) || !ReferenceEquals(current, expected) ||
+                    (expectedAgent is not null && !ReferenceEquals(current.AgentChannel, expectedAgent)) ||
+                    (expectedGeneration.HasValue && current.StreamGeneration != expectedGeneration.Value)) return;
                 Logger.Warning($"[Seats] '{seat.Name}' se apaga: {why}.");
-                Stop(seat.Id);
+                StopCore(seat.Id);
                 seat.StatusDetail = $"Apagado: {why}. Enciéndelo de nuevo desde OpenStreamMS.";
             }
             catch (Exception ex) { Logger.Warning($"[Seats] '{seat.Name}': no se pudo apagar tras el corte: {ex.Message}"); }
-            finally { _lost.TryRemove(seat.Id, out _); }
         });
     }
-
-    private readonly ConcurrentDictionary<Guid, byte> _lost = new();
 
     private sealed class ActiveSeatSession : IDisposable
     {
         // Se cambian al reiniciar la sesión del puesto (agente nuevo, mismo presentador).
         public required NamedPipeServerStream AgentServer { get; set; }
         public required SeatChannel AgentChannel { get; set; }
+        internal Task AgentBridge { get; set; } = Task.CompletedTask;
         public required NamedPipeServerStream HostServer { get; init; }
         public required SeatChannel HostChannel { get; init; }
         public required CancellationTokenSource Cts { get; init; }
-        public int AgentPid { get; set; }
-        public int HostPid { get; init; }
+        public required SafeProcessHandle AgentProcess { get; set; }
+        public required SafeProcessHandle HostProcess { get; init; }
+        public required RdpSessionCreator.RdpLogonBinding ConsoleBinding { get; init; }
+        public int StreamGeneration { get; set; }
+        public uint WindowsSession { get; set; }
+        public RdpSessionCreator.RdpLogonBinding? LogonBinding { get; set; }
         /// <summary>Tamaño de las texturas del agente (y del presentador).</summary>
         public int Width { get; init; }
         public int Height { get; init; }
+        public uint LuidLow { get; init; }
+        public int LuidHigh { get; init; }
         /// <summary>Nodos USB pasados a WinUSB (hay que devolverlos a su driver al apagar).</summary>
         public List<string> Captured { get; } = [];
+        public Guid CaptureOwner { get; } = Guid.NewGuid();
         public List<UsbHidReader> Readers { get; } = [];
         /// <summary>Mandos del puesto fuera de Windows, entregados a la sesión como mandos OsmsPad.</summary>
         public Gamepad.SeatPadCapture? Pads { get; set; }
 
+        internal readonly object DeviceGate = new();
+        private bool _disposed;
+        private readonly TaskCompletionSource _retirement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Retirement => _retirement.Task;
+        internal void RequireOpen()
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(ActiveSeatSession));
+        }
+
+        // Keep the physical HID capture owner across restart, but retire every
+        // old reader and virtual pad before starting a different Windows logon.
+        internal void QuiesceReadersForRestart()
+        {
+            Task completion;
+            lock (DeviceGate)
+            {
+                RequireOpen();
+                foreach (var r in Readers) r.Dispose();
+                Pads?.Dispose();
+                completion = Task.WhenAll(Readers.Select(r => r.Completion).Append(Pads?.Retirement ?? Task.CompletedTask));
+            }
+            if (!completion.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Old peripheral readers are still retiring; session restart refused.");
+            lock (DeviceGate)
+            {
+                RequireOpen();
+                Readers.Clear();
+                Pads = null;
+            }
+        }
+
+        private TextureTransferAck? _pendingTransfer;
+        internal TextureTransferAck BeginTransfer()
+        {
+            var transfer = new TextureTransferAck();
+            if (Interlocked.CompareExchange(ref _pendingTransfer, transfer, null) is not null)
+                throw new InvalidOperationException("A presentation transfer is already pending.");
+            return transfer;
+        }
+        internal void AcknowledgeTransfer(JsonObject control) =>
+            (Volatile.Read(ref _pendingTransfer) ?? throw new InvalidDataException("No pending presentation transfer.")).Acknowledge(control);
+        internal void FinishTransfer(TextureTransferAck transfer)
+        {
+            transfer.Wait(Cts.Token);
+            Interlocked.CompareExchange(ref _pendingTransfer, null, transfer);
+        }
+
+        internal void RetireAgentBridge()
+        {
+            // After input-reader retirement, interrupt the old receive and
+            // wait for any in-flight host write. No old media may follow a
+            // waiting or reattach command on the same presenter channel.
+            AgentChannel.Dispose();
+            if (!AgentBridge.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("The previous agent relay is still active.");
+        }
+
+        private void RestoreCaptured()
+        {
+            bool restored = true;
+            foreach (var node in Captured)
+            {
+                try { if (!UsbCapture.Release(node, CaptureOwner)) restored = false; }
+                catch (Exception ex) { restored = false; Logger.Warning($"[SeatUsb] Device restoration failed: {ex.Message}"); }
+            }
+            if (!restored) throw new InvalidOperationException("HID driver restoration was not confirmed; rollback evidence retained.");
+        }
+
         public void Dispose()
         {
-            // Primero los lectores: sueltan en la sesión lo que hubiera pulsado mientras el canal sigue abierto.
-            foreach (var r in Readers) try { r.Dispose(); } catch { }
-            try { Pads?.Dispose(); } catch { }
+            Task readers, pads;
+            lock (DeviceGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                foreach (var r in Readers) r.Dispose();
+                readers = Task.WhenAll(Readers.Select(r => r.Completion));
+                try
+                {
+                    Pads?.Dispose();
+                    pads = Pads?.Retirement ?? Task.CompletedTask;
+                }
+                catch (Exception ex) { pads = Task.FromException(ex); }
+            }
+            // Allow release events to reach the old agent, but never wait on
+            // another synchronous pipe write when closing the presentation.
+            try { readers.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
             try { Cts.Cancel(); } catch { }
-            try { AgentChannel.SendJson(new JsonObject { ["op"] = "stop" }); } catch { }
-            try { HostChannel.SendJson(new JsonObject { ["op"] = "stop" }); } catch { }
             try { AgentChannel.Dispose(); } catch { }
             try { AgentServer.Dispose(); } catch { }
             try { HostChannel.Dispose(); } catch { }
             try { HostServer.Dispose(); } catch { }
+            AgentProcess.Dispose();
+            HostProcess.Dispose();
             try { Cts.Dispose(); } catch { }
+            _ = FinishRetirement(readers, pads);
+        }
+
+        private async Task FinishRetirement(Task readers, Task pads)
+        {
+            // Even if one subsystem faults, independently retire the other.
+            var hid = readers.ContinueWith(t =>
+            {
+                t.GetAwaiter().GetResult();
+                RestoreCaptured();
+            }, TaskScheduler.Default);
+            try
+            {
+                await Task.WhenAll(hid, pads);
+                _retirement.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[SeatUsb] Peripheral retirement failed; review retained rollback evidence: {ex.Message}");
+                _retirement.TrySetException(ex);
+                _ = _retirement.Task.Exception;
+            }
         }
     }
 

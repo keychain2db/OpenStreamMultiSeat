@@ -2,7 +2,7 @@
   "GroupService": ":",
   "TaskStartService": "Khởi động dịch vụ ngay sau khi cài đặt",
   "IconComment": "OpenStreamMS",
-  "StatusInstallService": "Đăng ký dịch vụ Windows và cài đặt trình điều khiển (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Đăng ký dịch vụ Windows...",
   "StatusRemoveRemoteIdd": "Đang xóa trình điều khiển hiển thị trước đó (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Đang cài đặt trình điều khiển hiển thị máy trạm (RemoteIdd)...",
   "StatusStartService": "Bắt đầu dịch vụ...",

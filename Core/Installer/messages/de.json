@@ -2,7 +2,7 @@
   "GroupService": "Service:",
   "TaskStartService": "Starten Sie den Dienst direkt nach der Installation",
   "IconComment": "OpenStreamMS Bedienfeld",
-  "StatusInstallService": "Registrieren des Windows-Dienstes und Installieren von Treibern (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Registrieren des Windows-Dienstes...",
   "StatusRemoveRemoteIdd": "Entfernen des vorherigen Bildschirmtreibers (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Installieren des Workstation-Anzeigetreibers (RemoteIdd)...",
   "StatusStartService": "Dienst starten...",

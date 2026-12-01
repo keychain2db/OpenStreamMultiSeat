@@ -10,39 +10,41 @@ script descarga una vez el paquete NuGet oficial `Microsoft.Windows.WDK.x64`
 Para limpiarlo basta con borrar esa carpeta.
 
 Qué hace, en orden (para en el primer fallo):
-1. Compila y ejecuta `test\SharedFrameTest.exe` (contrato de `SharedFrame.h`).
-2. Compila y ejecuta `RemoteIddPerf.exe` (rendimiento entre procesos en la GPU real; se
-   salta con `set RIDD_NOPERF=1`).
-3. Compila `RemoteIdd.dll` con `/W4 /WX` contra **IddCx 1.4** y **UMDF 2.31**: la base
-   más baja con IDD remotos (Windows 10 2004–22H2; 2.33 ya es de Windows 11 y Windows 10 rechaza el driver).
-4. Sella `RemoteIdd.inf` con `stampinf` y lo valida con `infverif`.
+1. Compila y ejecuta las pruebas portables de identidad, topología, admisión y captura.
+2. Compila y ejecuta `NamedFrameGpuTest.exe` con superficies sintéticas en la GPU real;
+   `set RIDD_SKIP_GPU_TESTS=1` omite únicamente su ejecución.
+3. Compila y prueba `OsmsRdsProvider.dll` y compila `RemoteIdd.dll` con `/W4 /WX`
+   contra **IddCx 1.4** y **UMDF 2.31**.
+4. Sella `RemoteIdd.inf` con `stampinf`. `infverif /u` valida ambos destinos y
+   `infverif /w /wbuild 10.0.22000` comprueba el aislamiento del paquete desde
+   Windows 11. En Windows 10 el INF asocia el reflector del sistema mediante
+   `AddService`. En Windows 11 usa el `WUDFRD.inf` del sistema.
 
 **No firma ni instala nada.**
 
-## Estado esperado al instalar (hoy)
-- El INF instala y el WUDFHost carga `RemoteIdd.dll`.
-- `EvtDeviceD0Entry` llega hasta `IddCxAdapterInitAsync`, que **devuelve error**: el
-  adaptador no lo ha creado la pila de escritorio remoto. Es el comportamiento esperado.
-  Se ve con DebugView (`RemoteIdd: IddCxAdapterInitAsync 0x...`).
-- No aparece ningún monitor. **Correcto**: falta el proveedor de protocolo RDS (D1).
+El driver tiene un único transporte de captura autorizado para el monitor primario.
+`RIDD_DUAL_MONITOR=1` habilita dos monitores nativos extendidos; sin esta variable
+se conserva la configuración de un monitor. CI compila ambas configuraciones con
+`RIDD_SKIP_GPU_TESTS=1`, sin instalar ni publicar controladores. La compilación CI
+no equivale a calificación del controlador en una sesión real.
 
-## Firma
-Es el paso más invasivo y conviene evitarlo en el PC de trabajo:
-- **Pruebas**: firma de test, que exige `bcdedit /set testsigning on` (cambio global del
-  arranque, marca de agua en el escritorio). Hacerlo solo en una VM o en un equipo de
-  pruebas, nunca en el PC de los puestos.
-- **Uso real**: firma *attestation* en el Partner Center de Microsoft (certificado EV).
-  No toca el arranque ni la configuración de Windows.
+## Calificación y firma
 
-## Desinstalar sin dejar rastro
-```
-pnputil /enum-devices /class Display      (localizar Root\OsmsRemoteIdd\...)
-pnputil /remove-device <instancia>
-pnputil /enum-drivers                     (localizar el oemNN.inf de OpenStreamMS)
-pnputil /delete-driver oemNN.inf /uninstall
-```
-El driver vive solo en el Driver Store y no escribe registro ni ficheros propios.
+La compilación genera archivos sin firmar. Los antiguos scripts de instalación
+RemoteIdd y OsmsPad están deshabilitados: no se importan certificados de prueba,
+no se modifica el arranque, no se cambia TermService y no se registra el proveedor.
+La calificación necesita una revisión del paquete firmado de forma confiable y de
+su instalación transaccional, además de un entorno Windows con acceso independiente
+a la consola. No desactivar Secure Boot, HVCI ni la verificación de firmas.
 
-## Siguiente hito real
-Proveedor de protocolo RDS (D1 en `TASKS.md`). Ver principios de mínima invasión en
-`README.md`.
+Los puntos de entrada `Core/Installer/package-remoteidd.ps1` y
+`Native/OsmsPad/package.ps1` ahora solo copian los archivos de compilación a una
+carpeta nueva. No generan catálogo ni firma, no verifican firmas preexistentes y no son instaladores. Usar directorios de compilación y salida controlados por el operador, sin modificaciones concurrentes. Mantener estos
+archivos fuera de la publicación normal. Un proceso de firma autorizado debe
+establecer la procedencia y compatibilidad de cada binario y catálogo antes de
+una futura instalación revisada.
+
+Para instalaciones antiguas, consultar [LEGACY-REMOVAL.md](LEGACY-REMOVAL.md).
+La validación de GPU sintética no certifica una sesión remota real.
+
+Para el contrato de estado v5 y la recuperación de un dispositivo nuevo, consultar [remoteidd-device-recovery.md](../../docs/remoteidd-device-recovery.md).

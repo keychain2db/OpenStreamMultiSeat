@@ -19,9 +19,6 @@
   "state.Error": "Błąd",
   "pair.title": "Żądanie parowania",
   "pair.body": "{0} chce sparować z „{1}”. Kliknij, aby wejść do PIN.",
-  "pair.tvNamed": "Telewizor {0}",
-  "pair.tvAt": "Telewizor ustawiony na {0}",
   "pair.deviceAt": "Urządzenie w {0}",
-  "pair.tv": "Telewizor z Moonlight WebRTC\nUrządzenie",
   "pair.device": "A Moonlight"
 }

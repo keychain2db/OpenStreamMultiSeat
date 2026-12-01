@@ -29,7 +29,9 @@
       if (body && typeof body === 'object' && body.code && this.has('sunmgr.err.' + body.code)) {
         return this.t('sunmgr.err.' + body.code, { detail: /^HTTP \d+$/.test(body.message || '') ? body.message : this.t('error.request') });
       }
-      text = typeof body === 'string' ? body : body?.detail || body?.message || body?.title || text;
+      // Structured responses may contain non-text fields; keep the message adapter textual.
+      text = typeof body === 'string' ? body :
+        [body?.detail, body?.message, body?.title].find(value => typeof value === 'string' && value.trim()) ?? text;
     } catch { /* Plain text responses are also supported. */ }
     const required = text.match(/El campo '(Name|Username|Password)' es obligatorio/);
     if (required) return this.t('error.required', { field: this.t({ Name: 'new.nameLabel', Username: 'login.user', Password: 'login.password' }[required[1]]).replace(/\s*\*$/, '') });

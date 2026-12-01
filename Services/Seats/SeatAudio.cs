@@ -132,7 +132,7 @@ internal sealed class SeatJitterBuffer : NAudio.Wave.IWaveProvider
     private readonly NAudio.Wave.BufferedWaveProvider _buf;
     private readonly int _target, _max, _block;
     private readonly bool _float;
-    private volatile bool _playing;
+    private volatile bool _playing, _retired;
     private bool _fadeIn;
 
     public int Underruns, Drops;
@@ -155,8 +155,17 @@ internal sealed class SeatJitterBuffer : NAudio.Wave.IWaveProvider
 
     private int Align(int bytes) => bytes / _block * _block;
 
+    // Retirement is one-way. A new agent gets a new provider and must
+    // announce its audio format before any of its data can be accepted.
+    internal void Retire()
+    {
+        _retired = true;
+        _buf.ClearBuffer();
+    }
+
     public void Add(byte[] data)
     {
+        if (_retired) return;
         _buf.AddSamples(data, 0, data.Length);
         int excess = _buf.BufferedBytes - _max;
         if (excess > 0)
@@ -170,6 +179,7 @@ internal sealed class SeatJitterBuffer : NAudio.Wave.IWaveProvider
 
     public int Read(byte[] buffer, int offset, int count)
     {
+        if (_retired) { Array.Clear(buffer, offset, count); return count; }
         if (!_playing)
         {
             if (_buf.BufferedBytes < _target) { Array.Clear(buffer, offset, count); return count; }
@@ -187,6 +197,9 @@ internal sealed class SeatJitterBuffer : NAudio.Wave.IWaveProvider
             _playing = false;
             Underruns++;
         }
+        // A playback callback already in progress during retirement should
+        // return silence when it observes the transition, not queued old audio.
+        if (_retired) Array.Clear(buffer, offset, count);
         return count;
     }
 

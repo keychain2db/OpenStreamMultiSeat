@@ -256,7 +256,7 @@
 <section class="form-section ">
           <h4 class="form-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span data-i18n="sec.options">Opciones</span></h4>
         <div class="form-row form-check">
-          <label><input type="checkbox" name="ExclusiveSession" checked> <span data-i18n="seat.exclusive">Uso exclusivo (pausa Moonlight/WebRTC mientras el puesto está activo)</span></label>
+          <label><input type="checkbox" name="ExclusiveSession" checked> <span data-i18n="seat.exclusive">Uso exclusivo (pausa Moonlight/Artemis mientras el puesto está activo)</span></label>
         </div>
         <div class="form-row form-check">
           <label><input type="checkbox" name="AutoStart" checked> <span data-i18n="seat.autostart">Encender automáticamente al arrancar el servicio</span></label>
@@ -266,6 +266,48 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" onclick="closeSeatModal()" data-i18n="btn.cancel">Cancelar</button>
           <button type="submit" class="btn btn-primary" data-i18n="btn.save">Guardar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Saved protocol reservations; this dialog never starts a transport. -->
+<div class="modal-backdrop hidden" id="protocol-modal" onclick="handleBackdropClick(event,'protocol-modal')">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="protocol-title" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <h3 id="protocol-title" data-i18n="proto.reservations">Streaming reservations</h3>
+      <button class="modal-close" type="button" onclick="closeProtocolModal()" data-i18n-aria="btn.close" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint" data-i18n="proto.pendingHint">WebRTC settings are saved only. WebRTC and combined sessions cannot start until the transport is restored.</p>
+      <div id="protocol-error" class="auth-alert error hidden" role="alert"></div>
+      <form onsubmit="saveProtocol(event)" novalidate>
+        <div class="form-row">
+          <label for="protocol-mode" data-i18n="proto.mode">Requested transport</label>
+          <select id="protocol-mode" onchange="updateProtocolFields()">
+            <option value="Moonlight">Moonlight / Artemis</option>
+            <option value="WebRtc" data-i18n="proto.pendingWebRtc">WebRTC (pending)</option>
+            <option value="Both" data-i18n="proto.pendingBoth">Both (pending)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="protocol-port" data-i18n="proto.signalingPort">WebRTC signaling port (TCP)</label>
+          <input id="protocol-port" type="number" min="1024" max="65535" step="1">
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="protocol-media-min" data-i18n="proto.mediaMin">First media port (UDP)</label>
+            <input id="protocol-media-min" type="number" min="1024" max="65535" step="1">
+          </div>
+          <div class="form-row">
+            <label for="protocol-media-max" data-i18n="proto.mediaMax">Last media port (UDP)</label>
+            <input id="protocol-media-max" type="number" min="1024" max="65535" step="1">
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" onclick="closeProtocolModal()" data-i18n="btn.cancel">Cancel</button>
+          <button type="submit" id="protocol-save" class="btn btn-primary" data-i18n="btn.save">Save</button>
         </div>
       </form>
     </div>
@@ -300,7 +342,7 @@
             <label for="sess-kind-local" data-i18n="kind.local">Escritorio local</label>
           </div>
           <div class="hint rdp-only" data-i18n="kind.rdpHint">Sesión de Windows en segundo plano, independiente del escritorio de este PC.</div>
-          <div class="hint local-only" data-i18n="kind.localHint">Sunshine transmite el escritorio físico de este PC con el usuario que lo tenga abierto. Al detenerla no se cierra la sesión de Windows. Solo puede haber una.</div>
+          <div class="hint local-only" data-i18n="kind.localHint">Apollo transmite el escritorio físico de este PC con el usuario que lo tenga abierto. Al detenerla no se cierra la sesión de Windows. Solo puede haber una.</div>
         </div>
         <div class="hint local-only edit-only" data-i18n="kind.localEditHint">Sesión local: transmite el escritorio físico de este PC con el usuario que lo tenga abierto.</div>
         <div class="rdp-only">
@@ -372,18 +414,7 @@
           </section>
 <section class="form-section ">
           <h4 class="form-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg><span data-i18n="sec.stream">Streaming</span></h4>
-        <div class="form-row">
-          <label data-i18n="ux.protoLabel">¿Desde dónde te conectarás?</label>
-          <div class="segmented" role="radiogroup">
-            <input type="radio" name="SessProto" id="sess-proto-moonlight" value="Moonlight" onchange="updateProtocolFields()">
-            <label for="sess-proto-moonlight" data-i18n="ux.protoMoonlight">App Moonlight</label>
-            <input type="radio" name="SessProto" id="sess-proto-webrtc" value="WebRtc" onchange="updateProtocolFields()">
-            <label for="sess-proto-webrtc" data-i18n="ux.protoWebrtc">TV (WebRTC)</label>
-            <input type="radio" name="SessProto" id="sess-proto-both" value="Both" onchange="updateProtocolFields()" checked>
-            <label for="sess-proto-both" data-i18n="proto.both">Ambos</label>
-          </div>
-          <div class="hint" data-i18n="ux.protoHint">Moonlight en PC, móvil o consola; WebRTC en TVs Samsung con Moonlight WebRTC (requiere la build de sunshine-webrtc).</div>
-        </div>
+        <div class="hint">Apollo - Moonlight / Artemis</div>
           </section>
 <section class="form-section ">
           <h4 class="form-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span data-i18n="sec.options">Opciones</span></h4>
@@ -402,36 +433,20 @@
         <!-- La pantalla virtual solo sirve en el escritorio local: en una sesión RDP no hace nada. -->
         <div class="form-check local-only">
           <input type="checkbox" id="sess-vdd">
-          <label for="sess-vdd" data-i18n-html="ux.vddLabel_html"><strong>Pantalla virtual</strong> — Sunshine crea una pantalla con la resolución del cliente</label>
+          <label for="sess-vdd" data-i18n-html="ux.vddLabel_html"><strong>Pantalla virtual</strong> — Apollo crea una pantalla con la resolución del cliente</label>
         </div>
           </section>
 <section class="form-section form-section-wide form-section-plain">
           <h4 class="form-section-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.7 6.3 3 3-9.4 9.4H5.3v-3z"/><path d="m16 5 3 3"/></svg><span data-i18n="sec.advanced">Avanzado</span></h4>
         <details class="form-advanced" id="sess-advanced">
-          <summary data-i18n="ux.advSummary">Puertos, calidad RDP y opciones de Sunshine</summary>
+          <summary data-i18n="ux.advSummary">Puertos, calidad RDP y opciones de Apollo</summary>
           <h5 class="form-subtitle" data-i18n="ux.advPorts">Puertos</h5>
           <div class="form-row">
             <label for="sess-port" data-i18n="new.portLabel">Puerto de stream (Moonlight)</label>
-            <input type="number" id="sess-port" value="47989" min="1024" max="65514" required oninput="updateDerivedWebPort()">
+            <input type="number" id="sess-port" value="47989" min="1029" max="65514" required oninput="updateDerivedWebPort()">
             <div class="hint">
               <span data-i18n="ux.portHint">Se elige solo para no chocar con otras sesiones. Cámbialo solo si tu red lo necesita.</span>
               <span class="port-derived" id="sess-port-derived"></span>
-            </div>
-          </div>
-          <div class="form-grid" id="sess-webrtc-ports">
-            <div class="form-row">
-              <label for="sess-webrtc-port" data-i18n="proto.webrtcPortLabel">Puerto WebRTC (TVs)</label>
-              <input type="number" id="sess-webrtc-port" min="1024" max="65535">
-              <div class="hint" data-i18n="proto.webrtcPortHint">TCP. La app de la TV usa 8000 salvo que indiques otro puerto junto a la IP del PC.</div>
-            </div>
-            <div class="form-row">
-              <label for="sess-webrtc-media-min" data-i18n="proto.mediaLabel">Puertos UDP de vídeo/audio WebRTC</label>
-              <div class="port-range">
-                <input type="number" id="sess-webrtc-media-min" min="1024" max="65535" aria-label="min">
-                <span>–</span>
-                <input type="number" id="sess-webrtc-media-max" min="1024" max="65535" aria-label="max">
-              </div>
-              <div class="hint" data-i18n="proto.mediaHint">Rango que se abre en el firewall junto al UDP 8000 de descubrimiento de TVs.</div>
             </div>
           </div>
           <div class="rdp-only">
@@ -479,7 +494,7 @@
             <label for="sess-bg" data-i18n-html="ux.bgLabel_html"><strong>Ocultar la ventana del cliente RDP</strong> — recomendado; desactívalo solo para depurar</label>
           </div>
           </div>
-          <h5 class="form-subtitle" data-i18n="ux.advSunshine">Sunshine</h5>
+          <h5 class="form-subtitle" data-i18n="ux.advSunshine">Apollo</h5>
           <div class="form-row">
             <label for="sess-sunshine-name" data-i18n="ux.advNameLabel">Nombre visible en Moonlight</label>
             <input type="text" id="sess-sunshine-name" data-i18n-placeholder="new.advNamePlaceholder" placeholder="(usar nombre de la sesión)">
@@ -522,7 +537,7 @@
             <div class="hint" data-i18n-html="ux.outputHint_html">Solo si hay varias: nombre de Windows, p. ej. \\.\DISPLAY2. <code>output_name</code></div>
           </div>
           <div class="form-row">
-            <label for="sess-origin" data-i18n="ux.originLabel">Quién puede abrir el panel de Sunshine</label>
+            <label for="sess-origin" data-i18n="ux.originLabel">Quién puede abrir el panel de Apollo</label>
             <select id="sess-origin">
               <option value="" data-i18n="new.originDefault">Defecto (lan)</option>
               <option value="pc" data-i18n="new.origin_pc">pc — solo localhost</option>
@@ -533,20 +548,20 @@
           </div>
           <div class="form-grid">
             <div class="form-row">
-              <label for="sess-panel-user" data-i18n="new.panelUserLabel">Usuario panel Sunshine</label>
+              <label for="sess-panel-user" data-i18n="new.panelUserLabel">Usuario panel Apollo</label>
               <input type="text" id="sess-panel-user" autocomplete="off" data-i18n-placeholder="new.panelUserPlaceholder" placeholder="(generar automáticamente)">
             </div>
             <div class="form-row">
-              <label for="sess-panel-pass" data-i18n="new.panelPassLabel">Contraseña panel Sunshine</label>
+              <label for="sess-panel-pass" data-i18n="new.panelPassLabel">Contraseña panel Apollo</label>
               <input type="text" id="sess-panel-pass" autocomplete="off" data-i18n-placeholder="new.panelPassPlaceholder" placeholder="(generar automáticamente)">
             </div>
           </div>
-          <div class="hint" data-i18n="new.panelHint">Credenciales fijas para iniciar sesión en el panel web de Sunshine. Si dejas los campos vacíos, OpenStreamMS las genera la primera vez.</div>
+          <div class="hint" data-i18n="new.panelHint">Credenciales fijas para iniciar sesión en el panel web de Apollo. Si dejas los campos vacíos, OpenStreamMS las genera la primera vez.</div>
           <div class="form-check">
             <input type="checkbox" id="sess-rotate">
-            <label for="sess-rotate" data-i18n-html="new.rotateCredsLabel_html"><strong>Rotar credenciales Sunshine</strong></label>
+            <label for="sess-rotate" data-i18n-html="new.rotateCredsLabel_html"><strong>Rotar credenciales Apollo</strong></label>
           </div>
-          <div class="form-row">
+          <div class="form-row" hidden style="display:none">
             <label for="sess-exe" data-i18n="new.exeLabel">Ruta a sunshine.exe</label>
             <input type="text" id="sess-exe" data-i18n-placeholder="new.exePlaceholder" placeholder="(usar configuración global)">
             <div class="hint" data-i18n="new.exeHint">Déjalo vacío para usar la ruta definida en service.config.json.</div>
@@ -679,13 +694,13 @@
               <label class="level-option"><input type="radio" name="LogLevel" value="Off">
                 <span><strong data-i18n="settings.log.Off">Desactivado</strong><small data-i18n="settings.log.OffHint">No se escribe nada. Si algo falla, no quedará rastro.</small></span></label>
             </div>
-            <div class="hint" data-i18n="settings.logHint">Vale para el servicio, la bandeja, los puestos y Sunshine. Cada Sunshine lo aplica la próxima vez que se reinicie su sesión.</div>
+            <div class="hint" data-i18n="settings.logHint">Vale para el servicio, la bandeja, los puestos y Apollo. Cada Apollo lo aplica la próxima vez que se reinicie su sesión.</div>
           </div>
         </section>
         <section class="settings-pane" id="settings-pane-diag" role="tabpanel" aria-labelledby="settings-tab-diag">
           <h4 class="settings-section" data-i18n="settings.diagSection">Diagnóstico</h4>
           <div class="form-row">
-            <p class="hint diag-hint" data-i18n="settings.diagHint">Genera un .zip con la versión de Windows, datos del equipo, los logs de OpenStreamMS y de Sunshine (también los de la sesión anterior) y los errores de Windows. Oculta el nombre del equipo, las cuentas y los correos. Para más detalle, pon antes el nivel de log en Info y reproduce el fallo. Revísalo antes de enviarlo.</p>
+            <p class="hint diag-hint" data-i18n="settings.diagHint">Genera un .zip con la versión de Windows, datos del equipo, los logs de OpenStreamMS y de Apollo (también los de la sesión anterior) y los errores de Windows. Oculta el nombre del equipo, las cuentas y los correos. Para más detalle, pon antes el nivel de log en Info y reproduce el fallo. Revísalo antes de enviarlo.</p>
             <label for="diag-days" data-i18n="settings.diagDays">Eventos de Windows</label>
             <div class="diag-row">
               <select id="diag-days">
@@ -883,7 +898,7 @@
 
       <p class="about-desc" data-i18n-html="about.description_html">
         Servicio Windows que crea y gestiona sesiones RDP aisladas para streaming de juegos
-        con <strong>Sunshine</strong> y <strong>Moonlight</strong>. Permite tener múltiples
+        con <strong>Apollo</strong> y <strong>Moonlight</strong>. Permite tener múltiples
         sesiones de streaming independientes, cada una con su propio perfil y ciclo de vida,
         todo controlado desde una interfaz web o API REST.
       </p>
@@ -893,7 +908,7 @@
           <span class="about-feature-icon">⚡</span>
           <div>
             <div class="about-feature-title" data-i18n="about.feat1.title">Sesiones RDP aisladas</div>
-            <div class="about-feature-desc" data-i18n="about.feat1.desc">Cada sesión corre bajo su propio usuario Windows con Sunshine independiente</div>
+            <div class="about-feature-desc" data-i18n="about.feat1.desc">Cada sesión corre bajo su propio usuario Windows con Apollo independiente</div>
           </div>
         </div>
         <div class="about-feature">
@@ -933,9 +948,12 @@
             <span class="about-credit-name">FreeRDP</span>
             <span class="about-credit-desc" data-i18n="about.credit.freerdp">Cliente RDP para crear la sesión de stream</span>
           </a>
-          <a href="https://github.com/LizardByte/Sunshine" target="_blank" rel="noopener" class="about-credit">
-            <span class="about-credit-name">Sunshine</span>
+          <a href="https://github.com/ClassicOldSong/Apollo" target="_blank" rel="noopener" class="about-credit">
+            <span class="about-credit-name">Apollo</span>
             <span class="about-credit-desc" data-i18n="about.credit.sunshine">Servidor de streaming compatible con Moonlight</span>
+          </a>
+          <a href="https://github.com/LizardByte/Sunshine" target="_blank" rel="noopener" class="about-credit">
+            <span class="about-credit-name">Sunshine (LizardByte)</span>
           </a>
           <a href="https://github.com/nefarius/HidHide" target="_blank" rel="noopener" class="about-credit">
             <span class="about-credit-name">HidHide</span>
@@ -964,11 +982,11 @@
   </div>
 </div>
 
-<!-- ─── Modal: gestión Sunshine ─────────────────────────────────────────── -->
+<!-- ─── Modal: gestión Apollo ─────────────────────────────────────────── -->
 <div class="modal-backdrop hidden" id="sunmgr-modal" onclick="handleBackdropClick(event,'sunmgr-modal')">
   <div class="modal modal-lg" onclick="event.stopPropagation()">
     <div class="modal-header">
-      <h3 id="sunmgr-title">Sunshine</h3>
+      <h3 id="sunmgr-title">Apollo</h3>
       <button class="modal-close" type="button" data-i18n-aria="btn.close" aria-label="Cerrar" onclick="closeSunMgrModal()">×</button>
     </div>
     <div class="modal-body">
@@ -1180,7 +1198,7 @@
     </div>
     <div class="modal-body">
       <p class="dep-desc" data-i18n="power.description">
-        Programa un apagado o reinicio del equipo. Las sesiones de Sunshine y RDP se cortarán.
+        Programa un apagado o reinicio del equipo. Las sesiones de Apollo y RDP se cortarán.
       </p>
 
       <div class="form-row">

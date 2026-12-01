@@ -65,7 +65,8 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
     private readonly string _owner;
     private readonly ViGEmPads _pads;
     private readonly Thread _thread;
-    private volatile bool _stopping;
+    private readonly UsbReaderLifetime _lifetime = new();
+    internal Task Completion => _lifetime.Completion;
     private readonly object _handleLock = new();
     private SafeFileHandle? _file;
     private IntPtr _winusb;
@@ -81,14 +82,14 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
         _owner = owner;
         _pads = pads;
         _pads.Feedback += OnFeedback;
-        _thread = new Thread(Run) { IsBackground = true, Name = $"Pad {instanceId}", Priority = ThreadPriority.Highest };
+        _thread = new Thread(() => _lifetime.RunWorker(Run)) { IsBackground = true, Name = $"Pad {instanceId}", Priority = ThreadPriority.Highest };
         _thread.Start();
     }
 
     private void Run()
     {
         string? lastError = null;
-        while (!_stopping)
+        while (!_lifetime.Stopping)
         {
             try
             {
@@ -97,9 +98,10 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
                     if (error != lastError) Logger.Log($"[PadCapture] Esperando a {_instanceId}: {error}");
                     lastError = error;
                     Close();
-                    Thread.Sleep(1000);
+                    _lifetime.RetryDelay();
                     continue;
                 }
+                if (_lifetime.Stopping) break;
                 lastError = null;
 
                 var pad = _pads.Create(_session, _owner);
@@ -111,15 +113,16 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
                 var report = new byte[64];
                 var last = default(PadState);
                 bool first = true;
-                int traced = 0, sent = 0;
+                int sent = 0;
                 long lastSent = 0;
+                using var request = _lifetime.CreateReadRequest();
+                int errorCode = 0;
                 fixed (byte* buf = report)
-                    while (!_stopping && WinUsb_ReadPipe(_winusb, inPipe, buf, report.Length, out int read, IntPtr.Zero))
+                    while (request.Read(_file!, _winusb, inPipe, buf, report.Length, out int read, out errorCode))
                     {
-                        // Diagnóstico: los primeros informes en crudo, para ver el formato real del mando.
-                        if (traced < 6) { traced++; Logger.Log($"[PadCapture] informe ({read} bytes): {Convert.ToHexString(report, 0, Math.Min(read, 32))}"); }
+                        if (_lifetime.Stopping) break;
                         // Informe de estado: tipo 0x00, longitud 0x14 (20 bytes). Hay otros (LED, auriculares).
-                        if (read < 14 || report[0] != 0x00 || report[1] < 0x0E) continue;
+                        if (read < 14 || read > report.Length || report[0] != 0x00 || report[1] < 0x0E) continue;
                         var s = new PadState(
                             Buttons: (ushort)(report[2] | (report[3] << 8)),
                             LeftTrigger: report[4], RightTrigger: report[5],
@@ -134,19 +137,19 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
                         lastSent = now;
                         _pads.Input(pad, s);
                         if (++sent is 1 or 50 or 500)
-                            Logger.Log($"[PadCapture] {sent} estado(s) entregados a {virtualId} (botones 0x{s.Buttons:X4}, LX {s.ThumbLX}, LY {s.ThumbLY}).");
+                            Logger.Log($"[PadCapture] {sent} estado(s) entregados a {virtualId} (sin datos de entrada).");
                     }
-                if (!_stopping) Logger.Log($"[PadCapture] {_instanceId} desconectado o lectura fallida (error {Marshal.GetLastWin32Error()}, {sent} estado(s) entregados); se espera a que vuelva.");
+                if (!_lifetime.Stopping) Logger.Log($"[PadCapture] {_instanceId} desconectado o lectura fallida (error {errorCode}, {sent} estado(s) entregados); se espera a que vuelva.");
             }
             catch (Exception ex)
             {
                 Logger.Warning($"[PadCapture] {_instanceId}: {ex.Message}");
-                Thread.Sleep(1000);
+                _lifetime.RetryDelay();
             }
             finally
             {
-                DropPad();
-                Close();
+                try { DropPad(); }
+                finally { Close(); }
             }
         }
     }
@@ -156,14 +159,14 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
     {
         inPipe = 0;
         var g = UsbCapture.InterfaceGuid;
-        if (CM_Get_Device_Interface_List_SizeW(out int len, ref g, _instanceId, 0) != 0 || len <= 1) return "sin interfaz WinUSB (mando apagado o desconectado)";
+        if (CM_Get_Device_Interface_List_SizeW(out int len, ref g, _instanceId, 0) != 0 || len is <= 1 or > 32768) return "sin interfaz WinUSB (mando apagado o desconectado)";
         var list = new char[len];
         if (CM_Get_Device_Interface_ListW(ref g, _instanceId, list, len, 0) != 0) return "sin interfaz WinUSB";
         string path = new string(list).Split('\0', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
         if (path.Length == 0) return "sin interfaz WinUSB";
 
         var file = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000 /*OVERLAPPED*/, IntPtr.Zero);
-        if (file.IsInvalid) return $"CreateFile {Marshal.GetLastWin32Error()}";
+        if (file.IsInvalid) { int error = Marshal.GetLastWin32Error(); file.Dispose(); return $"CreateFile {error}"; }
         if (!WinUsb_Initialize(file, out var winusb)) { int e = Marshal.GetLastWin32Error(); file.Dispose(); return $"WinUsb_Initialize {e}"; }
         lock (_handleLock) { _file = file; _winusb = winusb; }
 
@@ -178,7 +181,12 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
             else if (outPipe == 0) outPipe = pi[4];
         }
         if (inPipe == 0) return $"sin endpoint de entrada ({ifd[4]} endpoints)";
-        lock (_handleLock) _outPipe = outPipe;
+        // Feedback is synchronous and serialized with Close; bound the normal
+        // transfer timeout, without treating it as a hard shutdown deadline.
+        uint timeout = 1000;
+        if (outPipe != 0 && !WinUsb_SetPipePolicy(winusb, outPipe, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof(uint), ref timeout))
+            return "could not bound feedback transfer";
+        lock (_handleLock) { _outPipe = outPipe; _led = 0xFF; }
         return null;
     }
 
@@ -192,16 +200,19 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
 
     private void OnFeedback(uint pad, byte large, byte small, byte led)
     {
-        lock (_handleLock) if (_pad != pad) return;
-        Write([0x00, 0x08, 0x00, large, small, 0x00, 0x00, 0x00]);
-        if (led != _led && led < 4) { _led = led; SetLed(led); }
+        lock (_handleLock)
+        {
+            if (_lifetime.Stopping || _pad != pad) return;
+            Write([0x00, 0x08, 0x00, large, small, 0x00, 0x00, 0x00]);
+            if (led != _led && led < 4) { _led = led; SetLed(led); }
+        }
     }
 
     private void Write(byte[] data)
     {
         lock (_handleLock)
         {
-            if (_winusb == IntPtr.Zero || _outPipe == 0) return;
+            if (_lifetime.Stopping || _winusb == IntPtr.Zero || _outPipe == 0) return;
             fixed (byte* p = data) WinUsb_WritePipe(_winusb, _outPipe, p, data.Length, out _, IntPtr.Zero);
         }
     }
@@ -217,23 +228,22 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
     {
         lock (_handleLock)
         {
-            if (_winusb != IntPtr.Zero) { WinUsb_Free(_winusb); _winusb = IntPtr.Zero; }
+            if (_winusb != IntPtr.Zero)
+            {
+                if (!WinUsb_Free(_winusb)) throw new InvalidOperationException("WinUSB interface retirement failed.");
+                _winusb = IntPtr.Zero;
+            }
             _file?.Dispose();
             _file = null;
             _outPipe = 0;
         }
     }
 
+    // Only Run retires the virtual pad and native handles.
     public void Dispose()
     {
-        _stopping = true;
+        _lifetime.RequestStop();
         _pads.Feedback -= OnFeedback;
-        lock (_handleLock)
-            if (_winusb != IntPtr.Zero)
-                for (byte p = 0x81; p < 0x90; p++) WinUsb_AbortPipe(_winusb, p);
-        _thread.Join(2000);
-        DropPad();
-        Close();
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -246,9 +256,8 @@ internal sealed unsafe class Xbox360PadReader : IDisposable
     [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_Free(IntPtr w);
     [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_QueryInterfaceSettings(IntPtr w, byte alt, byte* desc);
     [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_QueryPipe(IntPtr w, byte alt, byte idx, byte* info);
-    [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_ReadPipe(IntPtr w, byte pipe, byte* buf, int len, out int read, IntPtr ov);
+    [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_SetPipePolicy(IntPtr w, byte pipe, uint policy, uint length, ref uint value);
     [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_WritePipe(IntPtr w, byte pipe, byte* buf, int len, out int written, IntPtr ov);
-    [DllImport("winusb", SetLastError = true)] private static extern bool WinUsb_AbortPipe(IntPtr w, byte pipe);
 }
 
 /// <summary>
@@ -263,12 +272,16 @@ internal sealed class SeatPadCapture : IDisposable
     private readonly HashSet<string> _pending;
     private readonly HashSet<string> _done = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _captured = [];
+    private readonly Guid _captureOwner = Guid.NewGuid();
     private readonly List<Xbox360PadReader> _readers = [];
     private readonly object _lock = new();
     private ViGEmPads? _client;
     private IDisposable? _watch;
     private bool _disposed;
+    private bool _started;
     private int _scheduled;
+    private readonly TaskCompletionSource _retirement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task Retirement => _retirement.Task;
 
     public SeatPadCapture(string owner, uint windowsSession, IEnumerable<string> usbPorts)
     {
@@ -277,7 +290,7 @@ internal sealed class SeatPadCapture : IDisposable
         _pending = new HashSet<string>(usbPorts, StringComparer.OrdinalIgnoreCase);
     }
 
-    private string OwnerKey => $"seat:{_owner}:{_session}";
+    private string OwnerKey => $"seat:{_owner}:{_session}:{_captureOwner}";
 
     /// <summary>Puertos cuyo mando ya está fuera de Windows (los demás siguen con HidHide y ACL).</summary>
     public IReadOnlyCollection<string> CapturedPorts { get { lock (_lock) return _done.ToList(); } }
@@ -286,11 +299,13 @@ internal sealed class SeatPadCapture : IDisposable
     {
         // Antes del primer mando virtual: sin esto nacería con el filtro de Steam, que lo publica
         // a todas las sesiones por encima de HidHide (ver SteamXboxFilter).
-        SteamXboxFilter.Engage(OwnerKey);
-        TryPending();
         lock (_lock)
         {
-            if (_disposed || _pending.Count == 0) return;
+            if (_disposed || _started) return;
+            _started = true;
+            SteamXboxFilter.Engage(OwnerKey);
+            TryPending();
+            if (_pending.Count == 0) return;
             Logger.Log($"[PadCapture] '{_owner}': {_pending.Count} mando(s) sin conectar o sin modo Xbox 360 todavía; se capturarán al aparecer.");
             _watch = GamepadSessionIsolation.Cm.WatchEnumeration((id, _) =>
             {
@@ -341,7 +356,8 @@ internal sealed class SeatPadCapture : IDisposable
     /// <summary>Captura el mando de un puerto si está. False si no hay ViGEmBus (no tiene sentido seguir).</summary>
     private bool TryCapture(string port)
     {
-        if (PadCapture.FindTargets(port) is not var (pads, others)) return true;
+        if (PadCapture.FindTargets(port) is not { } targets) return true;
+        var (pads, others) = targets;
         _client ??= ViGEmPads.Open();
         if (_client is null)
         {
@@ -352,11 +368,17 @@ internal sealed class SeatPadCapture : IDisposable
         foreach (var node in others.Concat(pads))
         {
             if (_captured.Contains(node, StringComparer.OrdinalIgnoreCase)) continue;
-            if (UsbCapture.IsCaptured(node) || UsbCapture.Capture(node)) _captured.Add(node);
+            if (UsbCapture.Capture(node, _captureOwner)) _captured.Add(node);
             else Logger.Warning($"[PadCapture] '{_owner}': {node} sigue en Windows (no se pudo pasar a WinUSB).");
         }
         var ready = pads.Where(p => _captured.Contains(p, StringComparer.OrdinalIgnoreCase)).ToList();
-        if (ready.Count == 0) return true;   // el mando no pasó a WinUSB: sigue pendiente
+        // Keep the port pending unless all currently known interfaces were
+        // captured. A partial composite capture is not proof of isolation.
+        if (ready.Count != pads.Count || others.Any(node => !_captured.Contains(node, StringComparer.OrdinalIgnoreCase)))
+        {
+            Logger.Warning($"[PadCapture] '{_owner}': incomplete USB capture for {port}; retry pending, isolation not established.");
+            return true;
+        }
         foreach (var pad in ready)
             if (!_readers.Any(r => string.Equals(r.InstanceId, pad, StringComparison.OrdinalIgnoreCase)))
                 _readers.Add(new Xbox360PadReader(pad, _session, _owner, _client));
@@ -369,21 +391,47 @@ internal sealed class SeatPadCapture : IDisposable
 
     public void Dispose()
     {
+        Task completion;
         lock (_lock)
         {
             if (_disposed) return;
             _disposed = true;
             _watch?.Dispose();
             _retry?.Dispose();
-            foreach (var r in _readers) try { r.Dispose(); } catch { }
-            try { _client?.Dispose(); } catch { }
-            // El mando a su driver (xusb22) y las demás interfaces al suyo.
-            // Uno desconectado (mando dormido) no se puede tocar ahora: queda anotado y UsbCapture
-            // lo devuelve en cuanto vuelva a aparecer.
-            foreach (var node in _captured) UsbCapture.Release(node);
-            if (_captured.Count > 0)
-                Logger.Log($"[PadCapture] '{_owner}': {_captured.Count} interfaz(es) de mando devueltas a Windows.");
-            SteamXboxFilter.Release(OwnerKey);
+            foreach (var r in _readers) r.Dispose();
+            completion = Task.WhenAll(_readers.Select(r => r.Completion));
         }
+        // Do not free the ViGEm client or restore drivers while a worker might
+        // still be in native code. The unique capture owner prevents readoption.
+        if (!completion.IsCompleted)
+            Logger.Log("[PadCapture] Waiting for reader retirement before restoring drivers.");
+        _ = completion.ContinueWith(t =>
+        {
+            try
+            {
+                if (t.IsCompletedSuccessfully) Finish();
+                else t.GetAwaiter().GetResult();
+                _retirement.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"[PadCapture] Retirement failed; review retained capture ownership: {ex.Message}");
+                _retirement.TrySetException(ex);
+                _ = _retirement.Task.Exception; // ordinary stop may not await retirement
+            }
+        }, TaskScheduler.Default);
+    }
+
+    private void Finish()
+    {
+        _client?.Dispose();
+        bool restored = true;
+        foreach (var node in _captured)
+        {
+            try { if (!UsbCapture.Release(node, _captureOwner)) restored = false; }
+            catch (Exception ex) { restored = false; Logger.Warning($"[PadCapture] Device restoration failed: {ex.Message}"); }
+        }
+        SteamXboxFilter.Release(OwnerKey);
+        if (!restored) throw new InvalidOperationException("Controller driver restoration was not confirmed; rollback evidence retained.");
     }
 }

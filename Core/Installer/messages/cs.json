@@ -2,7 +2,7 @@
   "GroupService": "Servis:",
   "TaskStartService": "Spusťte službu ihned po instalaci",
   "IconComment": "OpenStreamMS ovládací panel",
-  "StatusInstallService": "Registrace služby Windows a instalace ovladačů (ViGEmBus, HidHide)...",
+  "StatusInstallService": "Registrace služby Windows...",
   "StatusRemoveRemoteIdd": "Odebrání předchozího ovladače displeje (RemoteIdd)...",
   "StatusInstallRemoteIdd": "Instalace ovladače zobrazení pracovní stanice (RemoteIdd)...",
   "StatusStartService": "Spouštění služby...",

@@ -1,202 +1,178 @@
-using System.Runtime.InteropServices;
-using System.Text.Json;
 using Microsoft.Win32;
+using System.ComponentModel;
+using System.ServiceProcess;
 
 namespace OpenStreamMS.Core.Helpers
 {
     /// <summary>
-    /// Borra todo lo que OpenStreamMS deja fuera de su carpeta de instalación
-    /// (<c>OpenStreamMS.exe --purge-data</c>, desde los desinstaladores). La carpeta de
-    /// instalación la borra el desinstalador. Idempotente: se puede repetir sin efectos.
+    /// Removes verified dedicated accounts and administratively controlled product data.
+    /// Unbound paths and shared temporary files are never recursively purged.
     /// </summary>
     public static class DataPurge
     {
-        [DllImport("wtsapi32.dll", SetLastError = true)]
-        static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr sessions, out int count);
-
-        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "WTSQuerySessionInformationW")]
-        static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out int bytes);
-
-        [DllImport("wtsapi32.dll")]
-        static extern void WTSFreeMemory(IntPtr memory);
-
-        [DllImport("wtsapi32.dll", SetLastError = true)]
-        static extern bool WTSLogoffSession(IntPtr server, uint sessionId, bool wait);
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct WTS_SESSION_INFO { public uint SessionId; public IntPtr WinStationName; public int State; }
-
-        const int WTSUserName = 5;
-        const string ProfileList = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
-
         public static int Run()
         {
             Console.WriteLine("[Purge] Borrando los datos de OpenStreamMS fuera de la carpeta de instalación...");
 
-            // Lo que los puestos cambian en el sistema se restaura antes de borrar los ficheros
-            // de ProgramData donde se apunta (lo mismo hace --uninstall; repetirlo no hace nada).
-            Step("Restaurar ratones/teclados, bloqueo de consola y derecho de apagar", () =>
-            {
-                OpenStreamMS.Services.Seats.UsbCapture.RestoreAll();
-                OpenStreamMS.Services.Seats.ConsoleLockGuard.Release();
-                ShutdownRight.Restore();
-            });
-
-            Step("Cerrar las sesiones de los usuarios osms-", LogoffIsolatedSessions);
-            Step("Eliminar usuarios osms- y sus perfiles", RemoveIsolatedUsers);
-            Step("Eliminar carpetas _OpenStreamMS_Stream de los perfiles", RemoveStreamProfiles);
-
+            // Preserve legacy rollback evidence and provider files until an administrator
+            // has completed independent removal. The journal contents are never trusted.
             var programData = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "OpenStreamMS");
-            Step($"Eliminar {programData}", () => DeleteDir(programData));
-            Step(@"Eliminar HKLM\SOFTWARE\OpenStreamMS", () =>
-                Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\OpenStreamMS", throwOnMissingSubKey: false));
-            Step("Eliminar ficheros temporales", RemoveTempFiles);
+            try
+            {
+                if (HasRemoteIddRemovalEvidence())
+                {
+                    Console.WriteLine("[Purge] Experimental RemoteIdd removal must be reviewed before purging data.");
+                    return 1;
+                }
+                ConfirmServiceStopped(requestStop: true);
+                if (IsolatedUserManager.ListUnverifiedManagedAccounts().Count != 0)
+                    throw new InvalidOperationException("Unverified osms- accounts exist; review them manually before purging data.");
+                if (PathPresent(programData)) SecureFile.RequireAdminControlledPurgeTree(programData);
+                ConfirmServiceStopped(requestStop: false);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Purge] Preflight failed: {ex.Message}");
+                return 1;
+            }
 
-            Console.WriteLine("[Purge] Completado.");
+            // Lo que los puestos cambian en el sistema se restaura antes de borrar los ficheros
+            // de ProgramData donde se apunta (lo mismo hace --uninstall; repetirlo no hace nada).
+            if (!Step("Restaurar ratones/teclados, bloqueo de consola y derecho de apagar", () =>
+            {
+                OpenStreamMS.Services.Seats.UsbCapture.RestoreAll();
+                OpenStreamMS.Services.Seats.SeatDeviceAccess.RestoreAll();
+                OpenStreamMS.Services.Seats.ConsoleLockGuard.Release();
+                ShutdownRight.Restore();
+                SingleSessionPerUser.RestoreSaved();
+                OpenStreamMS.Services.Gamepad.SteamXboxFilter.RestoreSaved();
+                RequireNoPendingPolicyRollback(programData);
+            })) return 1;
+
+            // Do not bypass the dedicated-account logon binding on uninstall. If
+            // running outside LocalSystem, live sessions may require manual logoff.
+            if (!Step("Eliminar usuarios osms- y sus perfiles", RemoveIsolatedUsers))
+                return 1; // retain remaining data for manual recovery
+            if (!Step($"Eliminar {programData}", () =>
+                {
+                    ConfirmServiceStopped(requestStop: false);
+                    if (!PathPresent(programData)) return;
+                    SecureFile.RequireAdminControlledPurgeTree(programData);
+                    Directory.Delete(programData, recursive: true);
+                })) return 1;
+            if (!Step(@"Eliminar HKLM\SOFTWARE\OpenStreamMS", () =>
+                Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\OpenStreamMS", throwOnMissingSubKey: false))) return 1;
+
+            // Other users' profile trees and shared temporary directories are not
+            // ownership boundaries. Leave them for explicit, user-scoped cleanup.
+            Console.WriteLine("[Purge] Managed cleanup complete. Unbound profiles and shared temporary files were retained.");
             return 0;
         }
 
-        static void Step(string what, Action action)
+        internal static void ConfirmServiceStopped(bool requestStop)
         {
-            try { action(); Console.WriteLine($"[Purge] {what}: OK"); }
-            catch (Exception ex) { Console.WriteLine($"[Purge] {what}: {ex.Message}"); }
-        }
-
-        /// <summary>Un perfil cargado no se puede borrar: primero se cierra su sesión.</summary>
-        static void LogoffIsolatedSessions()
-        {
-            if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out var buffer, out int count)) return;
+            using var service = new ServiceController("OpenStreamMS");
             try
             {
-                int size = Marshal.SizeOf<WTS_SESSION_INFO>();
-                for (int i = 0; i < count; i++)
+                if (requestStop && service.Status != ServiceControllerStatus.Stopped)
                 {
-                    var info = Marshal.PtrToStructure<WTS_SESSION_INFO>(buffer + i * size);
-                    if (!WTSQuerySessionInformation(IntPtr.Zero, info.SessionId, WTSUserName, out var name, out _)) continue;
-                    string user;
-                    try { user = Marshal.PtrToStringUni(name) ?? ""; }
-                    finally { WTSFreeMemory(name); }
-
-                    if (user.StartsWith("osms-", StringComparison.OrdinalIgnoreCase))
-                    {
-                        WTSLogoffSession(IntPtr.Zero, info.SessionId, wait: true);
-                        Console.WriteLine($"[Purge]   sesión {info.SessionId} de '{user}' cerrada");
-                    }
+                    if (service.Status != ServiceControllerStatus.StopPending)
+                        service.Stop(stopDependentServices: false);
+                    service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
                 }
+                service.Refresh();
+                if (service.Status != ServiceControllerStatus.Stopped)
+                    throw new InvalidOperationException("OpenStreamMS service is not stopped; refusing data purge.");
             }
-            finally { WTSFreeMemory(buffer); }
+            catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception { NativeErrorCode: 1060 })
+            {
+                // ERROR_SERVICE_DOES_NOT_EXIST is the only accepted absent-service result.
+            }
+        }
+
+        internal static void RequireNoPendingPolicyRollback(string programData)
+        {
+            // Never delete unreviewed legacy evidence, even an empty-looking file.
+            foreach (var name in new[] { "shutdown-right-removed", "console-lock.json", "usb-capture.json", "device-access.json" })
+                if (PathPresent(Path.Combine(programData, name)))
+                    throw new InvalidOperationException("Legacy policy rollback evidence requires manual review before purge.");
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var single = machine.OpenSubKey(@"SOFTWARE\OpenStreamMS\SingleSessionPerUser");
+            using var steam = machine.OpenSubKey(@"SOFTWARE\OpenStreamMS\SteamXboxFilter");
+            if (single?.GetValue("Original") is not null || steam is { ValueCount: > 0 })
+                throw new InvalidOperationException("Legacy registry rollback evidence requires manual review before purge.");
+            foreach (var key in new[] { ShutdownRight.Journal, SingleSessionPerUser.Journal, DeviceRollbackJournal.UsbKey, DeviceRollbackJournal.AccessKey })
+                if (LsaPrivateData.Read(key) is not null)
+                    throw new InvalidOperationException("Protected policy rollback remains pending; retain all recovery evidence.");
+            if (OpenStreamMS.Services.Gamepad.SteamXboxFilter.HasPendingRollback())
+                throw new InvalidOperationException("Controller filter rollback remains pending.");
+        }
+
+        private static bool HasRemoteIddRemovalEvidence()
+        {
+            const string provider = OpenStreamMS.Services.Session.RdpWrapperManager.RemoteIddProviderClsid;
+            var commonData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "OpenStreamMS");
+            var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            if (PathPresent(Path.Combine(commonData, "remoteidd-install.json")) ||
+                PathPresent(Path.Combine(programFiles, "OpenStreamMS", "RemoteIdd"))) return true;
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var registration = machine.OpenSubKey(@"SOFTWARE\Classes\CLSID\" + provider);
+            if (registration is not null) return true;
+            using var stations = machine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations")
+                ?? throw new InvalidOperationException("Cannot enumerate Windows listeners.");
+            foreach (string name in stations.GetSubKeyNames())
+            {
+                using var station = stations.OpenSubKey(name)
+                    ?? throw new InvalidOperationException("Cannot verify Windows listener.");
+                if (Guid.TryParse(station.GetValue("LoadableProtocol_Object") as string, out var selected) && selected == Guid.Parse(provider))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool PathPresent(string path)
+        {
+            // File.Exists silently treats inaccessible paths as absent. Only a
+            // confirmed not-found result is sufficient for this destructive operation.
+            try { _ = File.GetAttributes(path); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
+        static bool Step(string what, Action action)
+        {
+            try { action(); Console.WriteLine($"[Purge] {what}: OK"); return true; }
+            catch (Exception ex) { Console.WriteLine($"[Purge] {what}: {ex.Message}"); return false; }
         }
 
         /// <summary>
-        /// Todos los usuarios osms-*: los de las sesiones y los conservados al borrar una.
-        /// Después, los perfiles y carpetas osms-* que hayan quedado sin cuenta.
+        /// Only dedicated local accounts with a durable, matching ownership SID.
         /// </summary>
         static void RemoveIsolatedUsers()
         {
-            var usernames = new HashSet<string>(IsolatedUserManager.ListManagedAccounts(), StringComparer.OrdinalIgnoreCase);
-            var file = OpenStreamMS.Core.Api.StreamSessionService.SessionsFilePath;
-            if (File.Exists(file))
-            {
-                using var doc = JsonDocument.Parse(File.ReadAllText(file));
-                foreach (var s in doc.RootElement.EnumerateArray())
-                {
-                    if (s.TryGetProperty("IsolatedUsername", out var u) && u.ValueKind == JsonValueKind.String &&
-                        IsolatedUserManager.IsManagedName(u.GetString()))
-                        usernames.Add(u.GetString()!);
-                    else if (s.TryGetProperty("Id", out var idProp) && Guid.TryParse(idProp.GetString(), out var id))
-                        usernames.Add(IsolatedUserManager.GetUsername(id));
-                }
-            }
+            if (IsolatedUserManager.ListUnverifiedManagedAccounts().Count != 0)
+                throw new InvalidOperationException("Unverified osms- accounts exist; review them manually before purging data.");
+            var usernames = IsolatedUserManager.ListManagedAccounts();
 
+            bool cleanupFailed = false;
             foreach (var username in usernames)
             {
-                try { new System.Security.Principal.NTAccount(username).Translate(typeof(System.Security.Principal.SecurityIdentifier)); }
-                catch (System.Security.Principal.IdentityNotMappedException) { continue; }   // sesión sin usuario aislado
-
                 try
                 {
-                    for (int attempt = 0; attempt < 5; attempt++)
-                    {
-                        if (IsolatedUserManager.TryDeleteProfile(username, out _)) break;
-                        Thread.Sleep(2000);   // profsvc tarda unos segundos en soltar el perfil tras el logoff
-                    }
+                    if (IsolatedUserManager.ResolveLocalAccountSid(username) is null) continue;
                     IsolatedUserManager.RemoveUser(username);
                     Console.WriteLine($"[Purge]   {username} eliminado");
                 }
                 catch (Exception ex)
                 {
+                    cleanupFailed = true;
                     Console.WriteLine($"[Purge]   {username}: {ex.Message}");
                 }
             }
-
-            foreach (var orphan in IsolatedUserManager.ListOrphans([], withSizes: false).Where(o => !o.AccountExists))
-            {
-                try
-                {
-                    IsolatedUserManager.DeleteOrphan(orphan.Key, []);
-                    Console.WriteLine($"[Purge]   perfil {orphan.Name} eliminado");
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[Purge]   perfil {orphan.Name}: {ex.Message}");
-                }
-            }
+            if (cleanupFailed)
+                throw new InvalidOperationException("Dedicated account cleanup incomplete; log off the affected accounts manually before retrying.");
         }
 
-        static void RemoveStreamProfiles()
-        {
-            using var list = Registry.LocalMachine.OpenSubKey(ProfileList);
-            if (list is null) return;
-            foreach (var sid in list.GetSubKeyNames())
-            {
-                using var key = list.OpenSubKey(sid);
-                if (key?.GetValue("ProfileImagePath") is not string path) continue;
-                var dir = Path.Combine(Environment.ExpandEnvironmentVariables(path), "_OpenStreamMS_Stream");
-                if (Directory.Exists(dir))
-                {
-                    DeleteDir(dir);
-                    Console.WriteLine($"[Purge]   {dir}");
-                }
-            }
-        }
-
-        /// <summary>
-        /// Temporales del servicio (SYSTEM): .rdp de mstsc, descargas de drivers y de RDP Wrapper
-        /// y el log de reserva. También los del usuario que desinstala.
-        /// </summary>
-        static void RemoveTempFiles()
-        {
-            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            var dirs = new[] { Path.Combine(windows, "SystemTemp"), Path.Combine(windows, "Temp"), Path.GetTempPath() };
-            foreach (var dir in dirs.Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists))
-                foreach (var pattern in new[] { "osms_*.rdp", "OpenStreamMS_*", "openstream*.log" })
-                    foreach (var f in Directory.EnumerateFileSystemEntries(dir, pattern))
-                    {
-                        try
-                        {
-                            if (Directory.Exists(f)) Directory.Delete(f, recursive: true);
-                            else File.Delete(f);
-                        }
-                        catch { /* en uso: se queda */ }
-                    }
-        }
-
-        static void DeleteDir(string dir)
-        {
-            if (!Directory.Exists(dir)) return;
-            // Los ficheros de solo lectura harían fallar Directory.Delete. Sin entrar en
-            // junctions: en un perfil de usuario podrían apuntar a cualquier sitio. (Directory.Delete
-            // tampoco las sigue: borra el enlace, no el destino.)
-            var options = new EnumerationOptions
-            {
-                RecurseSubdirectories = true,
-                AttributesToSkip      = FileAttributes.ReparsePoint,
-                IgnoreInaccessible    = true,
-            };
-            foreach (var f in Directory.EnumerateFiles(dir, "*", options))
-                try { File.SetAttributes(f, FileAttributes.Normal); } catch { }
-            Directory.Delete(dir, recursive: true);
-        }
     }
 }

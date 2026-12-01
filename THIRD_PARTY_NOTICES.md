@@ -2,26 +2,25 @@
 
 OpenStreamMS source code is licensed under the MIT License (see `LICENSE`).
 
-This repository and its installer redistribute the following unmodified third-party
-binaries. They are separate programs launched as independent processes (mere aggregation,
+This repository contains FreeRDP and can package a separately staged, patched Apollo build.
+These third-party binaries are separate programs launched as independent processes (mere aggregation,
 not linked into OpenStreamMS), so the MIT license does not apply to them. Each component
 remains under its own license; the full license text ships next to the binaries.
 
 | Component | Version | License | License file | Source code |
 |---|---|---|---|---|
-| [Sunshine](https://github.com/LizardByte/Sunshine) (LizardByte), [sunshine-webrtc](https://github.com/mlopezsegura/Sunshine-Web-RTC) build: upstream Sunshine plus Moonlight WebRTC for Samsung TVs | 2026.1006.152353-16-gbcde822b (commit `bcde822bd8f5d750be1eb71c8ccbcb87c98f0b7a`, upstream base `0594f62d4cc6179aa055f0363043adbc8849b62b`) | GPL-3.0 | `Sunshine/LICENSE.txt` | https://github.com/mlopezsegura/Sunshine-Web-RTC/tree/bcde822bd8f5d750be1eb71c8ccbcb87c98f0b7a |
+| [Apollo](https://github.com/ClassicOldSong/Apollo) | feature companion `73f805cd03cefd30cfbdde4cf5932b46413ae845` (tree `76ef195d35feb59ad805a59afe1c7156702cacbe`), based on upstream `adc5c5a0bd80831ce495434bb16aee2cd4175fb8`; exact fork revision [4574fbe](https://github.com/keychain2db/Apollo/commit/73f805cd03cefd30cfbdde4cf5932b46413ae845) | GPL-3.0 | `Apollo/LICENSE` (staged build) | https://github.com/ClassicOldSong/Apollo/tree/adc5c5a0bd80831ce495434bb16aee2cd4175fb8 |
 | [FreeRDP](https://github.com/FreeRDP/FreeRDP), [SlimFreeRDP](https://github.com/mlopezsegura/SlimFreeRDP) build: `wfreerdp.exe` only, static, with the patch in `FreeRDP/patches` | 3.33.0 (SlimFreeRDP `v3.33.0-slim.1`) | Apache-2.0 | `FreeRDP/LICENSE.txt` | https://github.com/mlopezsegura/SlimFreeRDP/tree/v3.33.0-slim.1 |
 | [OpenSSL](https://www.openssl.org) (statically linked into `wfreerdp.exe`) | 3.6.5 | Apache-2.0 | `FreeRDP/LICENSE.txt` | https://github.com/openssl/openssl/tree/openssl-3.6.5 |
-| [zlib](https://zlib.net) (bundled with Sunshine) | — | zlib | `Sunshine/zlib-LICENSE.txt` | https://github.com/madler/zlib |
+| [zlib](https://zlib.net) (when distributed with Apollo) | build-specific | zlib | license from corresponding Apollo build | https://github.com/madler/zlib |
 
-Sunshine's web UI (`Sunshine/assets/web`) contains compiled front-end libraries that are
-distributed as part of Sunshine under the terms of its release.
+## Corresponding source (GPL-3.0)
 
-## Source code offer (GPL-3.0)
-
-The corresponding source code for the Sunshine binaries is available at the commit
-linked above. If that link ever becomes unavailable, open an issue in this repository
-and the maintainer will provide the corresponding source for the distributed version.
+The OpenStreamMS checkout no longer includes the standalone streaming binary. Apollo is a
+separate process and its inherited executable name is `sunshine.exe`. Distribute the exact
+Apollo source, integration patches, dependency revisions, build scripts and notices alongside
+any resulting binary in accordance with its license. The integration source includes the MIT
+notice for the RemoteIdd consumer. Do not distribute a package without corresponding source.
 
 ## libvirtualgamepad (OsmsPad)
 

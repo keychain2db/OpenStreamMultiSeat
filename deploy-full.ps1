@@ -59,7 +59,7 @@ foreach ($d in 'Sunshine', 'FreeRDP', 'wwwroot', 'runtimes') {
 }
 
 Write-Host '== 4. Versiones desplegadas ==' -ForegroundColor Cyan
-Write-Host "   Sunshine: $((Get-Item (Join-Path $install 'Sunshine\sunshine.exe')).VersionInfo.ProductVersion)"
+Write-Host "   Apollo: $((Get-Item (Join-Path $install 'Apollo\sunshine.exe')).VersionInfo.ProductVersion)"
 Write-Host "   wfreerdp: $((Get-Item (Join-Path $install 'FreeRDP\wfreerdp.exe')).VersionInfo.FileVersion)"
 
 Write-Host '== 5. Start service ==' -ForegroundColor Cyan

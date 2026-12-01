@@ -17,8 +17,8 @@ jobs:
       matrix:
         qualification: ['false', 'true']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.404'
       - name: Build and test
@@ -29,7 +29,7 @@ jobs:
           --results-directory '${{ runner.temp }}/osms-managed-results'
       - name: Retain managed test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: managed-tests-qualification-${{ matrix.qualification }}
           path: '${{ runner.temp }}/osms-managed-results/managed.trx'
@@ -41,7 +41,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Parse driver scripts and test staging with inert files
         shell: powershell
         run: ./tests/qualification-staging.ps1
@@ -54,7 +54,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure portable contracts (no WDK)
         run: cmake -S Native/RemoteIdd/test -B "${{ runner.temp }}/remoteidd-contracts" -A x64
       - name: Build portable contracts
@@ -78,7 +78,7 @@ jobs:
       matrix:
         dual: ['0', '1']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Compile unsigned driver and provider; run non-GPU tests
         shell: cmd
         env:
@@ -91,11 +91,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.22.3'
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         id: msys2
         with:
           msystem: UCRT64
@@ -123,13 +123,13 @@ jobs:
           mkdir -p "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain"
           pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/msys2-packages.txt"
           { gcc --version; cmake --version; ninja --version; node --version; } > "$(cygpath -u "$RUNNER_TEMP")/apollo-toolchain/tool-versions.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apollo-toolchain-provenance
           path: ${{ runner.temp }}\apollo-toolchain\
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: keychain2db/Apollo
           ref: 73f805cd03cefd30cfbdde4cf5932b46413ae845
@@ -174,7 +174,7 @@ jobs:
           -RuntimePrefix "$env:MSYS2_LOCATION\ucrt64"
       - name: Verify Apollo package payload
         run: node tests/verify-apollo-package.cjs "${{ runner.temp }}\apollo-package"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apollo-pinned-runtime
           path: |
@@ -188,14 +188,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.404'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.22.3'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: apollo-pinned-runtime
           path: ${{ runner.temp }}\apollo-artifact
@@ -232,7 +232,7 @@ jobs:
           if ($item.Length -lt 50MB) { throw "Installer is unexpectedly small ($($item.Length) bytes)." }
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           "File: $installer; Bytes: $($item.Length); SHA256: $hash" | Tee-Object -FilePath "$env:RUNNER_TEMP\installer-evidence.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openstreamms-x64-development-installer
           path: |
@@ -245,7 +245,7 @@ jobs:
     name: Portable source tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # Localization preservation tests compare against a historical upstream commit.
           fetch-depth: 0
@@ -260,7 +260,7 @@ jobs:
       matrix:
         compiler: [g++, clang++]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check native runner failure handling
         run: bash tests/test-native-runner.sh
       - name: Check paired runner orchestration

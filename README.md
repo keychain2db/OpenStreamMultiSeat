@@ -73,11 +73,7 @@ Apollo is the sole streaming backend. Client interoperability and performance ar
 > not this branch. Ordinary RemoteIdd and composite startup remain blocked; do not weaken
 > Windows security controls to bypass the gate.
 
-After a reviewed ordinary installer is available, install as Administrator, open the dashboard,
-and read `setup-code.txt` in the installation directory using an elevated terminal or editor.
-The one-time setup code is regenerated on service restart until setup succeeds. Create the
-administrator account and configure the intended streaming addresses before connecting clients.
-Controller drivers are not installed automatically.
+Install as Administrator, then open the dashboard at http://localhost:5000 from the physical Windows console. Create the administrator account and configure the intended streaming addresses before connecting clients. Controller drivers are not installed automatically.
 
 > [!IMPORTANT]
 > **Several sessions at once.** Officially, several Windows sessions at the same time are only supported on **Windows Server with the Remote Desktop Session Host role and RDS user CALs**.
@@ -228,8 +224,7 @@ Open **OpenStreamMS** from the Start menu or the desktop: the dashboard opens in
 The management listener is loopback-only; remote management requires a separately configured
 authenticated HTTPS reverse proxy. Streaming firewall rules are independent of this listener.
 
-On first access you will be prompted for the protected one-time setup code and admin credentials, and a getting-started guide
-shows what is missing (components, first session, how to connect). The setup code is read from the installation directory by a Windows administrator and deleted after successful setup.
+On first access, create the administrator credentials from the physical Windows console. The getting-started guide shows how to configure components, create a session, and connect.
 
 The service protects persisted Windows/Apollo passwords and its authentication secret with Windows DPAPI under the service account. Existing nonempty plaintext fields are migrated on load; no new plaintext recovery copy is made. Back up the original configuration securely before upgrading and retain the service identity and DPAPI keys. The encrypted files are not a portable backup for another machine or account, and older builds cannot read the protected JSON format. If a secret cannot be recovered, stop and restore a trusted compatible backup or re-enter credentials through an administrator-controlled recovery procedure. Do not delete the original file to make startup succeed. Previously exposed credentials and old plaintext backups require separate review and rotation.
 

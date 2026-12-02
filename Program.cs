@@ -160,7 +160,6 @@ static async Task RunService(string[] args)
     var config = ServiceConfig.Load();
     var managementPolicy = new ManagementRequestPolicy(config.ManagementHttpsAuthority);
     Logger.SetThreshold(config.LogThreshold);
-    var initialSetup = new InitialSetup(config, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "setup-code.txt"));
 
     // Secretos fuera del alcance de los demás usuarios del equipo (puestos, sesiones de streaming).
     SecureFile.RestrictToAdmins(StreamSessionService.SessionsFilePath);
@@ -358,8 +357,8 @@ static async Task RunService(string[] args)
         if (password.Length < 8)
             return Results.Redirect("/setup.html?error=short");
 
-        if (!initialSetup.TryComplete(form["setupCode"].ToString(), username, password))
-            return Results.Redirect("/setup.html?error=code");
+        if (!InitialSetup.TryComplete(cfg, username, password))
+            return Results.Redirect("/login.html");
         Logger.Log($"[Auth] Credenciales configuradas para '{username}'.");
         return Results.Redirect("/login.html?setup=1");
     });
@@ -491,8 +490,7 @@ static bool IsPublicPath(string path) => path.StartsWith("/ext/", StringComparis
 /// </summary>
 static bool IsConsoleLocal(HttpContext ctx)
 {
-    var host = ctx.Request.Host.Host.ToLowerInvariant();
-    if (host is not ("localhost" or "127.0.0.1" or "[::1]" or "::1")) return false;
+    if (!InitialSetup.IsLoopbackRequest(ctx)) return false;
     var conn = ctx.Connection;
     int pid = LocalCaller.TcpClientPid(conn.RemoteIpAddress, conn.RemotePort, conn.LocalIpAddress, conn.LocalPort);
     return pid > 0 && LocalCaller.IsInConsoleSession(pid);
